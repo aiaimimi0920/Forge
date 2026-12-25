@@ -112,6 +112,7 @@ export async function research(db, u, op, x) {
     t.state = { pause: 'paused', resume: 'active', stop: 'cancelled' }[op];
     const pending = [];
     if (op === 'stop') {
+      if (t.ticket) t.reason = 'unknown';
       delete t.ticket;
       if (t.jobs.length) {
         const job = await db.get('job', t.jobs.at(-1));
@@ -128,10 +129,11 @@ export async function research(db, u, op, x) {
   ensure(t.state === 'active', '任务未运行', 409);
   async function finish(reason) {
     t.state = 'done';
-    t.reason = reason;
+    // A terminal event cannot certify an outstanding provider charge.
+    t.reason = t.ticket ? 'unknown' : reason;
     delete t.ticket;
     await db.save(t);
-    return { state: t.state, reason };
+    return { state: t.state, reason: t.reason };
   }
   if (t.deadline <= Date.now()) return finish('deadline');
   const a = await db.get('arena', t.arena),
@@ -206,6 +208,9 @@ export async function research(db, u, op, x) {
         source: await db.read(j.source),
       })),
     );
+    const now = Date.now();
+    if (now >= t.deadline) return finish('deadline');
+    if (a.end && now >= a.end) return finish('frozen');
     t.spentTokens += t.callTokens;
     t.spentMicros += t.callMicros;
     t.ticket = {
@@ -213,7 +218,7 @@ export async function research(db, u, op, x) {
       agent: agent.id,
       parents,
       by: u.id,
-      until: Math.min(t.deadline, Date.now() + 600000),
+      until: Math.min(t.deadline, a.end || Infinity, now + 600000),
     };
     await db.save(t);
     return {

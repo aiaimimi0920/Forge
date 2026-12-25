@@ -2,7 +2,8 @@
 
 Use --action seed --image sha256:... exactly once, then --action verify --project
 UUID --proof HEX against the new --sha at the same --origin. Supply the dedicated
-admin bearer via private stdin, not arguments or environment. Never replay a seed
+admin bearer via private stdin, not arguments or environment. For read-only verify,
+--session takes a temporary Forge session instead. Never replay a seed
 after an ambiguous failure; reconcile the project in the admin workspace first.
 Only a confirmed cancelled official run can use --action retry --project UUID
 --image sha256:...; it reuses the original private arena and preserves history.
@@ -16,7 +17,7 @@ import os
 import re
 import secrets
 import sys
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener
 
 from runner.__main__ import NoRedirect, work
@@ -74,16 +75,20 @@ def unique(pairs):
     return data
 
 
-def client(origin, key=None, allowed=READS):
+def client(origin, key=None, allowed=READS, *, session=False):
     check(re.fullmatch(ORIGIN, origin), "origin")
-    if key is not None:
+    if session:
+        check(allowed <= READS and re.fullmatch(HEX, key or ""), "session")
+    elif key is not None:
         check(re.fullmatch(r"[!-~]{32,256}", key), "credential")
     opener = build_opener(ProxyHandler({}), NoRedirect())
 
     def call(op, data=None, *, deny=None, **kwargs):
         check(op in allowed, "operation")
         headers = {"Content-Type": "application/json", "User-Agent": "Forge-Managed/0.1"}
-        if key is not None and op != "health":
+        if session and op != "health":
+            headers["Cookie"] = "forge=" + key
+        elif key is not None and op != "health":
             headers["Authorization"] = "Bearer " + key
         path = "/health" if op == "health" else "/api/" + op
         body = (
@@ -93,11 +98,22 @@ def client(origin, key=None, allowed=READS):
         )
         req = Request(origin + path, body, headers=headers)
         try:
-            with opener.open(req, timeout=30) as r:
-                check(deny is None and r.status == 200 and r.url == req.full_url, op)
-                raw = r.read(262145)
-                check(len(raw) <= 262144 and r.headers.get_content_type() == "application/json", op)
-                return json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
+            for attempt in range(2):
+                try:
+                    with opener.open(req, timeout=30) as r:
+                        check(deny is None and r.status == 200 and r.url == req.full_url, op)
+                        raw = r.read(262145)
+                        check(len(raw) <= 262144, op + " size")
+                        check(r.headers.get_content_type() == "application/json", op + " type")
+                        return json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
+                except HTTPError:
+                    raise
+                except (URLError, ConnectionError, TimeoutError) as error:
+                    reason = error.reason if isinstance(error, URLError) else error
+                    if op not in READS:
+                        raise Failure(op) from None
+                    if attempt or not isinstance(reason, (ConnectionError, TimeoutError)):
+                        raise Failure(f"{op} transport {type(reason).__name__}") from None
         except HTTPError as e:
             with e:
                 if (
@@ -110,7 +126,9 @@ def client(origin, key=None, allowed=READS):
                 raise Failure(f"{op} HTTP {e.code}") from None
         except Failure:
             raise
-        except Exception:
+        except Exception as error:
+            if op in READS:
+                raise Failure(f"{op} response {type(error).__name__}") from None
             raise Failure(op) from None
 
     return call
@@ -262,7 +280,12 @@ def run(args):
     check(not sys.stdin.isatty(), "private stdin required")
     key = sys.stdin.readline(260).rstrip("\r\n")
     allowed = READS | EXECUTE if write else READS
-    admin = client(args.origin, key, allowed | SETUP if args.action == "seed" else allowed)
+    admin = client(
+        args.origin,
+        key,
+        allowed | SETUP if args.action == "seed" else allowed,
+        session=args.session,
+    )
     actor = admin("me")
     check(actor["role"] == actor["id"] == "admin", "admin")
     if args.action == "preflight":
@@ -304,7 +327,12 @@ def parse(argv=None):
     p.add_argument("--project")
     p.add_argument("--proof")
     p.add_argument("--image")
+    p.add_argument(
+        "--session", action="store_true", help="read-only verify with a session on stdin"
+    )
     args = p.parse_args(argv)
+    if args.session and args.action != "verify":
+        p.error("--session requires verify")
     if not re.fullmatch(ORIGIN, args.origin) or not re.fullmatch(r"[a-f0-9]{40}", args.sha):
         p.error("expected managed origin and full commit SHA")
     if args.action != "verify":

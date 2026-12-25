@@ -230,7 +230,9 @@ async function render() {
       w.tasks.map((t) => [
         t.strategy,
         short(t.id),
-        state(t.state),
+        t.reason === 'unknown'
+          ? '<span role="alert">' + (t.state === 'cancelled' ? '已取消' : '已停止') + ' · 用量待核对</span>'
+          : state(t.state),
         t.jobs.length + '/' + t.limit,
         t.spentTokens,
         t.spentMicros,

@@ -56,7 +56,7 @@
 
 - 分开注入 `FORGE_KEY`、`FORGE_RESEARCH_KEY`；设置 `FORGE_ALLOW_RESEARCH=yes` 和 `FORGE_RESEARCH_URL`。默认服务需实现 `POST /v1/research`，接收本轮题目与预算，返回 files、note、parents、tokens、micros。密钥和 Forge 票据不作为提示词转发。服务必须独立执行授权和限额。
 - 可选 `FORGE_PROVIDER=responses`。`FORGE_RATES` 按模型名提供 input、output 两个整数上界，单位微美元/百万 token。先读目标模型目录、核对模型与费率、预估输入，再设输出上限。model 为 auto 时采用客户端固定优先序。服务需支持模型目录、输入计量及非流式 JSON 输出。未接入提供商账单，费率及计量必须另核实。
-- 发出生成许可后十分钟内未获确认，后续推进会以 unknown 停止，保留预扣；不要盲重放。暂停或取消不会追回已经发到外部的请求。程序报错先排查上游与任务状态。没有自动启动外部任务 CLI 的权限。
+- 生成许可最多十分钟，且不晚于任务截止或场次结束。仍有未确认许可时，超期或场次冻结后再次推进会以 `unknown` 停止；手动停止保留取消状态和 `unknown` 原因。此时显示“用量待核对”，预扣不退；先核对提供商请求记录、账单及 Forge 已保存的提案，不能重放生成请求。暂停或取消不会追回已发出的请求。没有自动启动外部任务 CLI 的权限。
 
 ## Google Cloud
 
@@ -75,6 +75,16 @@
 升级时须暂停业务写入。适配器拒绝复用已有的 `.forge/` 目录，禁用 Wrangler 磁盘日志，上传前重新核对桶的私有状态，并在退出备份步骤时清理执行器上的 SQL 文件。更新前后比对最多 10,000 条业务记录的 ID、类型、项目、创建时间、修订号及已发布版本、分片与任务的主要对象引用；不读取所有对象，不等于全量内容校验。异常或回执不明时先核对原任务和实例头，不重提部署。
 
 `preview` 仅支持 `test-<12位小写十六进制>` 隔离环境。用项目、版本、竞赛的脱敏目录投影在独立 D1 重建旧结构并迁移，在独立 R2 留校验副本。没有生产密钥、源码、用例、身份和业务任务，不启用定时写入，仅开放健康检查。`destroy-preview` 只清理已核对批准清单、资源绑定、任务标记及摘要的副本；异常停止人工核对。它是结构兼容性检查，不是生产克隆或灾备。不要以 dry-run 作为上线依据。
+
+### Windows 管理员登录
+
+仅在受信任的 Windows 账户、已审核的本地仓库与依赖上运行。需要 PowerShell 7.4 或更高版本、本项目 Node 依赖和本机 Chrome。先由部署管理员安全配置 `%LOCALAPPDATA%\Forge\production-admin.dpapi`（当前用户用 `ConvertFrom-SecureString` 生成的 DPAPI 密文，UTF-8 无 BOM，不带换行）。不要把管理密钥放在命令行、仓库或环境变量中。
+
+首次配置时，对照 SpringBok 回执独立核准专用实例地址，再在仓库根目录执行 `pwsh -NoProfile -File ./tools/open-managed.ps1 -PinOrigin https://prod-forge.<子域>.workers.dev`（替换整个示例地址）。这一步不联网，不覆盖已有绑定；`production-site.dpapi` 绑定当前用户、原点和密钥密文。已绑定的机器不用重复执行。更换站点或密钥时需要管理员重新核实并安全更新本机配置。
+
+- `pwsh -NoProfile -File ./tools/open-managed.ps1`：核实部署状态并打开独立的 Chrome 管理窗口。只有临时会话经私有标准输入传给子进程，浏览器不接触管理密钥。使用后点退出并关窗；正常关闭时启动器会向服务器注销会话。若进程异常中断且注销未确认，会话最长有效 8 小时。
+- 加 `-Check` 可无头验证管理员身份、四个工作区入口及退出。加 `-Revision <完整提交SHA>` 可限定部署版本。
+- 已有下文的项目基线时，使用 `-Project <原ID> -Proof <原摘要> -Revision <新SHA>` 只读核对业务内容。该模式需 Python，使用 `tests.managed --session`，不允许创建项目、评测或重试提交。
 
 ### 同实例升级验收
 

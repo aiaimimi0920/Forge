@@ -227,3 +227,22 @@ test('model catalog order, token accounting, no calls outside budget', async () 
   await assert.rejects(() => responses({ ...prompt, maxMicros: 1 }, call, prices));
   assert.equal(calls.filter((x) => x === '/v1/responses').length, 1);
 });
+
+test('large authorized values never round the output allowance up or the charge down', async () => {
+  const limit = Number.MAX_SAFE_INTEGER;
+  const prompt = { profile: { model: 'fixture' }, maxTokens: limit, maxMicros: limit, references: [] };
+  const rates = { fixture: { input: 0, output: 1_000_004 } };
+  const allowed = 9_007_163_226_088_086;
+  const call = async (path, body) => {
+    if (path === '/v1/models') return { data: [{ id: 'fixture' }] };
+    if (path.endsWith('input_tokens')) return { input_tokens: 1 };
+    assert.equal(body.max_output_tokens, allowed);
+    const text = JSON.stringify({ files: { 'main.py': 'pass' }, parents: [], note: '' });
+    return {
+      status: 'completed',
+      usage: { input_tokens: 1, output_tokens: allowed },
+      output: [{ type: 'message', content: [{ type: 'output_text', text }] }],
+    };
+  };
+  assert.equal((await responses(prompt, call, rates)).micros, limit);
+});

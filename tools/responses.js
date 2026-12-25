@@ -3,6 +3,7 @@ import { files, key } from '../server/schema.js';
 const priority = ['gpt-6.3-astra', 'gpt-6.1-sol', 'gpt-6-astra', 'gpt-6.2-sol', 'gpt-6.2-astra'];
 const proposal = z.strictObject({ files, note: z.string().max(2000), parents: z.array(key).max(8) });
 const rate = z.strictObject({ input: z.int().nonnegative(), output: z.int().positive() });
+const million = 1_000_000n;
 // Rates are explicit upper bounds in micro-USD per million tokens, no discounts assumed.
 export async function responses(prompt, call, prices) {
   const available = (await call('/v1/models')).data.map((x) => x.id);
@@ -18,12 +19,13 @@ export async function responses(prompt, call, prices) {
     input: JSON.stringify(prompt),
   };
   const { input_tokens: n } = await call('/v1/responses/input_tokens', body);
-  const max = Math.min(
-    prompt.maxTokens - n,
-    Math.floor((prompt.maxMicros * 1e6 - n * cost.input) / cost.output),
-  );
-  if (!Number.isSafeInteger(n) || n < 1 || !Number.isSafeInteger(max) || max < 16)
-    throw Error('剩余预算不足');
+  if (![n, prompt.maxMicros, prompt.maxTokens].every((x) => Number.isSafeInteger(x) && x > 0))
+    throw Error('用量或预算无效');
+  const input = BigInt(cost.input),
+    output = BigInt(cost.output);
+  const availableCost = BigInt(prompt.maxMicros) * million - BigInt(n) * input;
+  const max = Math.min(prompt.maxTokens - n, Number(availableCost / output));
+  if (!Number.isSafeInteger(max) || max < 16) throw Error('剩余预算不足');
   const reply = await call('/v1/responses', {
     ...body,
     max_output_tokens: max,
@@ -52,6 +54,8 @@ export async function responses(prompt, call, prices) {
   return {
     ...result,
     tokens: usage.input_tokens + usage.output_tokens,
-    micros: Math.ceil((usage.input_tokens * cost.input + usage.output_tokens * cost.output) / 1e6),
+    micros: Number(
+      (BigInt(usage.input_tokens) * input + BigInt(usage.output_tokens) * output + million - 1n) / million,
+    ),
   };
 }

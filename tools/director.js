@@ -42,7 +42,11 @@ if (import.meta.main) {
   const id = key.parse(process.argv[2]);
   for (;;) {
     const turn = await drive(id);
-    console.log(turn.state || 'submitted');
+    console.log(turn.reason ? turn.state + ': ' + turn.reason : turn.state || 'submitted');
+    if (turn.reason === 'unknown') {
+      console.error('生成回执未确认，预留额度未退回；先核对实际用量，不要重放。');
+      process.exitCode = 2;
+    }
     if (turn.state === 'done') break;
     await wait(5000);
   }

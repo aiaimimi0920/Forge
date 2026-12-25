@@ -157,6 +157,39 @@ class ManagedTests(unittest.TestCase):
         self.assertTrue(all(op in m.READS for op, status in self.ops))
         self.evaluate.assert_not_called()
 
+    def test_session_is_read_only_and_not_forwarded_on_health(self):
+        with self.assertRaisesRegex(m.Failure, "session"):
+            m.client(ORIGIN, "b" * 64, m.EXECUTE, session=True)
+        with self.assertRaisesRegex(m.Failure, "session"):
+            m.client(ORIGIN, "b" * 64 + ";extra=1", session=True)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            m.parse(BASE + SEED + ["--session"])
+        seen = []
+
+        def respond(req, timeout):
+            seen.append((req.get_header("Cookie"), req.get_header("Authorization")))
+            response = io.BytesIO(b"{}")
+            response.status, response.url, response.headers = 200, req.full_url, HTTPMessage()
+            response.headers["Content-Type"] = "application/json"
+            return response
+
+        with patch.object(self, "open", side_effect=respond):
+            call = m.client(ORIGIN, "b" * 64, session=True)
+            call("health")
+            call("me")
+            with self.assertRaisesRegex(m.Failure, "operation"):
+                call("project")
+        self.assertEqual(seen, [(None, None), ("forge=" + "b" * 64, None)])
+
+    def test_only_transient_reads_retry_once(self):
+        with patch.object(self, "open", side_effect=TimeoutError("private")) as send:
+            with self.assertRaisesRegex(m.Failure, "^health transport TimeoutError$"):
+                m.client(ORIGIN)("health")
+            self.assertEqual(send.call_count, 2)
+            with self.assertRaisesRegex(m.Failure, "^submit$"):
+                m.client(ORIGIN, "a" * 64, m.EXECUTE)("submit")
+            self.assertEqual(send.call_count, 3)
+
     def test_upgrade(self):
         receipt = self.invoke(BASE + SEED)
         self.assertEqual(set(receipt), {"project", "proof"})

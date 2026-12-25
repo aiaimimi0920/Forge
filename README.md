@@ -2,7 +2,7 @@
 
 面向工程问题的竞赛、评测和算法研发工作台。当前是 **0.1.0-dev.1 开发版**，不是 V0.1.0 正式发布。仓库仅包含平台源码、文档、合成测试和原创示范题，私有题库与运行数据独立存放。
 
-[题目与接口](docs/CONTRACT.md) · [研发与部署](docs/OPERATIONS.md) · [验收记录与缺口](docs/ACCEPTANCE.md)
+[题目与接口](docs/CONTRACT.md) · [研发与部署](docs/OPERATIONS.md) · [Windows 管理员登录](docs/OPERATIONS.md#windows-管理员登录) · [验收记录与缺口](docs/ACCEPTANCE.md)
 
 ## 本机试用
 

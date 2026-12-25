@@ -1,0 +1,304 @@
+// In-process transport only: real director/Worker protocol, synthetic model and Runner.
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import worker from '../server/index.js';
+import { drive } from '../tools/director.js';
+import { setup } from './database.js';
+
+const forge = 'https://forge.invalid',
+  gateway = 'https://gateway.invalid';
+const model = 'gpt-6.3-astra';
+const files = (i) => ({ 'main.py': '# candidate ' + i + '\nprint(int(input()) * 2)' });
+const routes = ['/v1/models', '/v1/responses/input_tokens', '/v1/responses'];
+
+async function fixture(t, { lose, ...overrides } = {}) {
+  // Block all network access, including any unexpected request during fixture setup.
+  let transport;
+  t.mock.method(globalThis, 'fetch', (...args) => {
+    assert(transport, 'unexpected fetch during setup');
+    return transport(...args);
+  });
+  const { env } = setup(t),
+    objects = new Map();
+  env.FORGE_ADMIN_KEY = 'fixture-admin-'.repeat(4);
+  env.STORE = {
+    put: (key, value) => objects.set(key, value),
+    get: (key) => (objects.has(key) ? { text: () => objects.get(key) } : null),
+  };
+  let clock = 1_800_000_000_000;
+  t.mock.method(Date, 'now', () => clock++);
+  const request = (key, op, data) =>
+    new Request(forge + '/api/' + op, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + key },
+      body: JSON.stringify(data),
+    });
+  const client = (key) => async (op, data) => {
+    const res = await worker.fetch(request(key, op, data), env);
+    assert.equal(res.status, 200, op);
+    return res.json();
+  };
+  const admin = client(env.FORGE_ADMIN_KEY);
+  const project = (await admin('project', { name: 'director fixture', language: 'python' })).id;
+  const grant = (role, name = role) => admin('access', { project, role, name, trusted: role === 'runner' });
+  const director = await grant('director'),
+    runner = await grant('runner');
+  const agents = [];
+  for (const strategy of ['left', 'right']) {
+    const { id } = await grant('agent', strategy);
+    agents.push({ id, model: 'auto', strategy });
+  }
+  const cases = ['sample', 'dev', 'official', 'final', 'general'].map((tier, i) => ({
+    tier,
+    input: i < 2 ? String(i) : 'hidden-input-' + i,
+  }));
+  const draft = await admin('draft', {
+    project,
+    problem: {
+      code: 'DOUBLE',
+      title: 'Double',
+      statement: 'Double the input.',
+      type: 'optimization',
+      cases,
+      checker: 'hidden-checker',
+    },
+  });
+  const version = (await admin('publish', { id: draft.id, rev: draft.rev })).id;
+  const arena = (await admin('arena', { version, title: 'Collaboration', sharing: 'collab' })).id;
+  const { id } = await admin('research', {
+    arena,
+    agents,
+    language: 'python',
+    strategy: 'agent',
+    independentRounds: 2,
+    minutes: 30,
+    limit: 5,
+    tokens: 225,
+    micros: 300,
+    callTokens: 45,
+    callMicros: 60,
+    ...overrides,
+  });
+
+  // Replace the entire environment for this test, never copy account configuration.
+  const original = process.env;
+  t.after(() => {
+    process.env = original;
+  });
+  process.env = {
+    FORGE_URL: forge,
+    FORGE_KEY: director.token,
+    FORGE_PROVIDER: 'responses',
+    FORGE_ALLOW_RESEARCH: 'yes',
+    FORGE_RESEARCH_URL: gateway,
+    FORGE_RESEARCH_KEY: 'fixture-gateway-key',
+    FORGE_RATES: JSON.stringify({ [model]: { input: 1_000_000, output: 2_000_000 } }),
+  };
+  const calls = [],
+    prompts = [],
+    proposals = [];
+  let ticket, counted;
+  transport = async (url, init) => {
+    const { origin, pathname } = new URL(url);
+    assert(url === origin + pathname);
+    assert.equal(init.redirect, 'error');
+    if (origin === forge) {
+      assert(['/api/tick', '/api/proposal'].includes(pathname));
+      assert(init.headers.Authorization === 'Bearer ' + director.token);
+      const res = await worker.fetch(new Request(url, init), env);
+      assert.equal(res.status, 200, pathname);
+      if (pathname === '/api/tick') {
+        const turn = await res.clone().json();
+        if (turn.state === 'generate') ticket = turn.token;
+      } else {
+        const proposal = JSON.parse(init.body);
+        assert(ticket && proposal.token === ticket);
+        proposals.push(proposal.parents);
+        if (lose === 'proposal') throw Error('lost proposal receipt');
+      }
+      return res;
+    }
+    assert.equal(origin, gateway);
+    assert.equal(pathname, routes[calls.length % 3]);
+    assert.equal(init.method, pathname === routes[0] ? 'GET' : 'POST');
+    assert(init.headers.Authorization === 'Bearer fixture-gateway-key');
+    calls.push(pathname);
+    if (pathname === routes[0]) {
+      assert(init.body === undefined);
+      return Response.json({ data: [{ id: 'gpt-6.1-sol' }, { id: model }] });
+    }
+    for (const value of [
+      ticket,
+      director.token,
+      runner.token,
+      env.FORGE_ADMIN_KEY,
+      'hidden-',
+      'fixture-gateway-key',
+    ]) {
+      assert(value && !init.body.includes(value), 'private field reached model');
+    }
+    const body = JSON.parse(init.body);
+    assert.equal(body.model, model);
+    if (pathname === routes[1]) {
+      counted = body.input;
+      return Response.json({ input_tokens: 10 });
+    }
+    assert.equal(body.input, counted);
+    assert.equal(body.store, false);
+    assert.equal(body.max_output_tokens, 25);
+    const prompt = JSON.parse(body.input),
+      i = prompts.length;
+    prompts.push(prompt);
+    if (lose === 'generation') throw Error('lost generation receipt');
+    const parents = prompt.references.slice(0, 2).map((r) => r.id);
+    const text = JSON.stringify({ files: files(i), note: 'round ' + i, parents });
+    return Response.json({
+      status: 'completed',
+      usage: { input_tokens: 10, output_tokens: 20 },
+      output: [{ type: 'message', content: [{ type: 'output_text', text }] }],
+    });
+  };
+
+  const node = client(runner.token);
+  async function score(job, tier, value) {
+    const task = await node('claim', { environment: 'synthetic', profiles: ['standard'] });
+    assert.equal(task.job, job);
+    assert.equal(task.test.tier, tier);
+    assert.equal(task.problem.checker, 'hidden-checker');
+    assert.deepEqual(task.source.files, files(prompts.length - 1));
+    const report = {
+      status: 'ok',
+      score: value,
+      ms: 3,
+      cpu: 2,
+      memory: 32,
+      p95: 3,
+      p99: 3,
+      diagnostic: 'hidden-diagnostic',
+    };
+    await node('result', { job, index: task.index, token: task.token, report });
+  }
+  const saved = async () => (await admin('workspace', { project })).tasks[0];
+  return {
+    admin,
+    arena,
+    id,
+    agents,
+    calls,
+    prompts,
+    proposals,
+    score,
+    saved,
+    next: () => drive(id),
+    expire: () => {
+      clock += 601_000;
+    },
+  };
+}
+
+test('director: independent feedback, two-parent collaboration, final and generalization', async (t) => {
+  const f = await fixture(t),
+    jobs = [];
+  for (let i = 0; i < 5; i++) {
+    const { job } = await f.next();
+    const p = f.prompts[i];
+    assert.deepEqual(p.profile, f.agents[i % 2]);
+    assert.equal(p.independent, i < 4);
+    assert.equal(p.statement, 'Double the input.');
+    assert.deepEqual(
+      p.cases.map((c) => c.tier),
+      ['sample', 'dev'],
+    );
+    assert(!('token' in p || 'checker' in p || 'state' in p));
+    const own = jobs.flatMap((id, j) => (j % 2 === i % 2 ? [j] : []));
+    assert.deepEqual(
+      p.recent.map((r) => [r.id, r.note, r.scores.score]),
+      own.map((j) => [jobs[j], 'round ' + j, j + 1]),
+    );
+    const refs = i === 4 ? [3, 2, 1] : own;
+    assert.deepEqual(
+      p.references.map((r) => [r.id, r.forkable, r.source.files]),
+      refs.map((j) => [jobs[j], true, files(j)]),
+    );
+    const parents = refs.slice(0, 2).map((j) => jobs[j]);
+    assert.deepEqual(f.proposals[i], parents);
+    assert.deepEqual(await f.next(), { state: 'waiting' });
+    assert.equal(f.calls.length, (i + 1) * 3);
+    await f.score(job, 'official', i + 1);
+    const row = await f.admin('job', { id: job });
+    assert.equal(row.owner, p.profile.id);
+    assert.deepEqual(row.parents, parents);
+    jobs.push(job);
+  }
+  assert.deepEqual(await f.next(), { state: 'done', reason: 'limit' });
+  const saved = await f.saved();
+  assert.deepEqual([saved.spentTokens, saved.spentMicros, saved.analysis.best.id], [150, 250, jobs[4]]);
+  assert.deepEqual(
+    new Set((await f.admin('lineage', { id: jobs[4] })).nodes.map((n) => n.id)),
+    new Set(jobs),
+  );
+  const final = await f.admin('final', { id: saved.analysis.best.id });
+  await f.score(final.id, 'final', 6);
+  await f.score(final.id, 'general', 7);
+  const archive = await f.admin('archive', { id: final.id });
+  const { manifest, source } = await f.admin('export', { id: archive.id });
+  assert.deepEqual([manifest.validation.final.score, manifest.validation.general.score], [6, 7]);
+  assert.deepEqual(source.files, files(4));
+  assert.equal(f.calls.length, 15);
+});
+
+test('director: no generation when the next reservation would exceed the budget', async (t) => {
+  const f = await fixture(t, { micros: 60 });
+  await f.score((await f.next()).job, 'official', 1);
+  assert.deepEqual(await f.next(), { state: 'done', reason: 'budget' });
+  const saved = await f.saved();
+  assert.deepEqual([saved.spentTokens, saved.spentMicros], [30, 50]);
+  assert.deepEqual(f.calls, routes);
+});
+
+test('director: lost generation keeps the reservation and expires unknown without replay', async (t) => {
+  const f = await fixture(t, { lose: 'generation' });
+  await assert.rejects(f.next, /lost generation receipt/);
+  assert.deepEqual(await f.next(), { state: 'inflight' });
+  f.expire();
+  assert.deepEqual(await f.next(), { state: 'done', reason: 'unknown' });
+  const saved = await f.saved();
+  assert.deepEqual([saved.spentTokens, saved.spentMicros, saved.jobs], [45, 60, []]);
+  assert.deepEqual(f.calls, routes);
+  assert.deepEqual(f.proposals, []);
+});
+
+for (const terminal of ['deadline', 'freeze', 'stop']) {
+  test('director: ' + terminal + ' preserves uncertainty about a reserved generation', async (t) => {
+    const f = await fixture(t, { lose: 'generation', minutes: 1 });
+    await assert.rejects(f.next, /lost generation receipt/);
+    if (terminal === 'deadline') f.expire();
+    else if (terminal === 'freeze') await f.admin('freeze', { id: f.arena });
+    else await f.admin('stop', { id: f.id });
+    if (terminal !== 'stop') assert.deepEqual(await f.next(), { state: 'done', reason: 'unknown' });
+    const saved = await f.saved();
+    assert.equal(saved.state, terminal === 'stop' ? 'cancelled' : 'done');
+    assert.equal(saved.reason, 'unknown');
+    assert.deepEqual([saved.spentTokens, saved.spentMicros, saved.jobs], [45, 60, []]);
+    assert.deepEqual(f.calls, routes);
+  });
+}
+
+test('director: deadline without an outstanding call remains a normal stop', async (t) => {
+  const f = await fixture(t, { minutes: 1 });
+  f.expire();
+  assert.deepEqual(await f.next(), { state: 'done', reason: 'deadline' });
+  assert.deepEqual(f.calls, []);
+});
+
+test('director: lost proposal receipt does not enqueue or bill twice', async (t) => {
+  const f = await fixture(t, { lose: 'proposal', limit: 1 });
+  await assert.rejects(f.next, /lost proposal receipt/);
+  assert.deepEqual(await f.next(), { state: 'waiting' });
+  const saved = await f.saved();
+  assert.deepEqual([saved.spentTokens, saved.spentMicros, saved.jobs.length], [30, 50, 1]);
+  await f.score(saved.jobs[0], 'official', 1);
+  assert.deepEqual(await f.next(), { state: 'done', reason: 'limit' });
+  assert.deepEqual(f.calls, routes);
+  assert.equal(f.proposals.length, 1);
+});
