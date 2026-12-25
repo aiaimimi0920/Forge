@@ -1,0 +1,7 @@
+[
+  {"tier":"sample","input":"5 2 6","expected":"4"},
+  {"tier":"dev","input":"7","expected":"0"},
+  {"tier":"official","input":"8 8 -10","expected":"18"},
+  {"tier":"final","input":"-4 8 9","expected":"12"},
+  {"tier":"general","input":"2 -4 3 30","expected":"27"}
+]

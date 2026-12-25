@@ -1,0 +1,310 @@
+import { jwtVerify, createRemoteJWKSet, errors } from 'jose';
+import { Fault, ensure, secret, digest } from './db.js';
+import { loginClient } from './naccount.js';
+const issuer = 'https://auth.aiaimimi.com';
+const cookie = (req, name) =>
+  req.headers
+    .get('cookie')
+    ?.split(/; */)
+    .find((x) => x.startsWith(name + '='))
+    ?.slice(name.length + 1);
+const flags = '; Path=/; HttpOnly; SameSite=Lax; Secure; Max-Age=';
+const remaining = (expires) => Math.max(0, Math.floor((expires - Date.now()) / 1000));
+const admin = { id: 'admin', role: 'admin', name: '管理员' };
+export async function resolve(req, env, db) {
+  const header = req.headers.get('Authorization');
+  if (header !== null) {
+    ensure(/^Bearer [^ ]{16,256}$/.test(header), '无效访问密钥', 401);
+    const hash = await digest(header.slice(7));
+    if (env.FORGE_ADMIN_KEY?.length >= 32 && (await digest(env.FORGE_ADMIN_KEY)) === hash) return admin;
+    const row = await db
+      .sql("SELECT * FROM records WHERE kind='identity' AND json_extract(data,'$.digest')=?", hash)
+      .first();
+    ensure(row, '密钥失效', 401);
+    const user = db.decode(row);
+    ensure(!user.revoked);
+    return user;
+  }
+  const token = cookie(req, 'forge');
+  if (!token) return { role: 'guest' };
+  const row = await db
+    .sql('SELECT identity FROM sessions WHERE digest=? AND expires>?', await digest(token), Date.now())
+    .first();
+  if (!row) return { role: 'guest' };
+  if (row.identity.startsWith('admin:'))
+    return env.FORGE_ADMIN_KEY?.length >= 32 &&
+      row.identity === 'admin:' + (await digest(env.FORGE_ADMIN_KEY))
+      ? admin
+      : { role: 'guest' };
+  if (row.identity === 'admin') return { role: 'guest' };
+  const [identity, version] = row.identity.split(':');
+  const user = await db.get('identity', identity);
+  return user.revoked || (user.digest && user.digest !== version) ? { role: 'guest' } : user;
+}
+export async function memberships(db, subject) {
+  ensure(typeof subject === 'string' && subject.trim().length > 0);
+  const rows = await db
+    .sql(
+      "SELECT * FROM records WHERE kind='identity' AND json_extract(data,'$.subject')=? AND json_extract(data,'$.revoked') IS NULL ORDER BY created,id",
+      subject,
+    )
+    .all();
+  const grants = rows.results.map(db.decode);
+  ensure(grants.length && new Set(grants.map((g) => g.scope)).size === grants.length, '请管理员核对主体授权');
+  return grants;
+}
+async function session(db, user, env, deadline) {
+  const value = secret();
+  if (deadline !== undefined) ensure(remaining(deadline) > 0, '登录凭据已过期', 401);
+  await db
+    .sql(
+      'INSERT INTO sessions VALUES(?,?,?)',
+      await digest(value),
+      user.role === 'admin'
+        ? 'admin:' + (await digest(env.FORGE_ADMIN_KEY))
+        : user.digest
+          ? user.id + ':' + user.digest
+          : user.id,
+      deadline ?? Date.now() + 28800000,
+    )
+    .run();
+  const seconds = deadline === undefined ? 28800 : remaining(deadline);
+  ensure(seconds > 0, '登录凭据已过期', 401);
+  return new Response(null, {
+    status: 303,
+    headers: { location: '/', 'Set-Cookie': 'forge=' + value + flags + seconds },
+  });
+}
+async function discovery() {
+  const r = await fetch(issuer + '/.well-known/openid-configuration', { redirect: 'error' });
+  ensure(r.ok, '身份服务不可用', 503);
+  const d = await r.json();
+  ensure(
+    d?.issuer === issuer &&
+      Array.isArray(d.token_endpoint_auth_methods_supported) &&
+      d.token_endpoint_auth_methods_supported.includes('none') &&
+      Array.isArray(d.code_challenge_methods_supported) &&
+      d.code_challenge_methods_supported.includes('S256') &&
+      ['authorization_endpoint', 'token_endpoint', 'jwks_uri', 'userinfo_endpoint'].every(
+        (k) => typeof d[k] === 'string' && d[k].startsWith(issuer + '/') && !/[?#]/.test(d[k]),
+      ),
+    '认证配置不匹配',
+    503,
+  );
+  return d;
+}
+const failures = {
+  transaction: [400, '登录请求无效、已过期或已使用，请重新发起登录。'],
+  denied: [403, 'NAccount 授权已取消或被拒绝。'],
+  identity: [401, '未能验证 NAccount 身份，请重新登录。'],
+  access: [403, '没有可用的项目授权，请联系 Forge 管理员核对账号绑定。'],
+  service: [503, '登录服务暂时不可用，请稍后重试。'],
+};
+const failed = (reason) =>
+  new Response(null, { status: 303, headers: { location: '/auth/failed/' + reason } });
+export async function auth(req, env, db, user) {
+  const u = new URL(req.url);
+  if (u.pathname === '/auth/session') {
+    ensure(
+      req.method === 'POST' &&
+        user.role !== 'guest' &&
+        user.role !== 'runner' &&
+        req.headers.has('Authorization'),
+    );
+    const response = await session(db, user, env);
+    return new Response(null, { status: 204, headers: { 'Set-Cookie': response.headers.get('Set-Cookie') } });
+  }
+  if (u.pathname.startsWith('/auth/switch/')) {
+    ensure(
+      req.method === 'POST' &&
+        req.headers.get('Origin') === u.origin &&
+        !req.headers.has('Authorization') &&
+        cookie(req, 'forge') &&
+        user.subject,
+    );
+    const target = (await memberships(db, user.subject)).find((g) => u.pathname === '/auth/switch/' + g.id);
+    ensure(target && target.id !== user.id);
+    const value = secret();
+    const row = await db
+      .sql(
+        'UPDATE sessions SET digest=?, identity=? WHERE digest=? AND identity=? AND expires>? RETURNING expires',
+        await digest(value),
+        target.id,
+        await digest(cookie(req, 'forge')),
+        user.id,
+        Date.now(),
+      )
+      .first();
+    ensure(row, '会话已变更', 409);
+    return new Response(null, {
+      status: 204,
+      headers: {
+        'Set-Cookie': 'forge=' + value + flags + remaining(row.expires),
+      },
+    });
+  }
+  if (u.pathname === '/auth/logout') {
+    ensure(req.method === 'POST');
+    await db.sql('DELETE FROM sessions WHERE digest=?', await digest(cookie(req, 'forge') || '')).run();
+    return new Response(null, { status: 204, headers: { 'Set-Cookie': 'forge=' + flags + '0' } });
+  }
+  ensure(req.method === 'GET');
+  if (u.pathname.startsWith('/auth/failed/')) {
+    const reason = u.pathname.slice('/auth/failed/'.length);
+    ensure(Object.hasOwn(failures, reason));
+    const [status, detail] = failures[reason];
+    return new Response(
+      `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>Forge 登录失败</title><h1>登录失败</h1><p>${detail}</p><a href="/">返回 Forge</a></html>`,
+      { status, headers: { 'Content-Type': 'text/html; charset=utf-8' } },
+    );
+  }
+  const redirect_uri = env.FORGE_ORIGIN + '/auth/callback';
+  if (u.pathname === '/auth/login') {
+    const client_id = await loginClient(req, env, db);
+    ensure(client_id, '未配置 NAccount', 403);
+    const d = await discovery(),
+      state = secret(),
+      verifier = secret(),
+      bind = secret();
+    await db
+      .sql(
+        'INSERT INTO transactions VALUES(?,?,?)',
+        await digest(JSON.stringify([state, bind])),
+        JSON.stringify({ verifier, client_id, redirect_uri }),
+        Date.now() + 300000,
+      )
+      .run();
+    const challenge = btoa(
+      String.fromCharCode(
+        ...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier))),
+      ),
+    )
+      .replaceAll('+', '-')
+      .replaceAll('/', '_')
+      .replaceAll('=', '');
+    const query = new URLSearchParams({
+      client_id,
+      redirect_uri,
+      state,
+      scope: 'openid profile',
+      response_type: 'code',
+      code_challenge_method: 'S256',
+      code_challenge: challenge,
+    });
+    return new Response(null, {
+      status: 302,
+      headers: {
+        location: d.authorization_endpoint + '?' + query,
+        'Set-Cookie': 'tx=' + bind + flags + '300',
+      },
+    });
+  }
+  ensure(u.pathname === '/auth/callback');
+  let response;
+  try {
+    const client_id = await loginClient(req, env, db);
+    response = client_id
+      ? await callback(db, env, u.searchParams, cookie(req, 'tx'), client_id, redirect_uri)
+      : failed('transaction');
+  } catch (e) {
+    if (e instanceof Fault && e.status === 403) response = failed('access');
+    else if (e instanceof errors.JOSEError || (e instanceof Fault && e.status === 401))
+      response = failed('identity');
+    else {
+      console.error('forge login failed', e.name);
+      response = failed('service');
+    }
+  }
+  response.headers.append('Set-Cookie', 'tx=' + flags + '0');
+  return response;
+}
+async function callback(db, env, q, bind, client, redirect) {
+  if (!bind || q.getAll('state').length !== 1 || !q.get('state')) return failed('transaction');
+  const row = await db
+    .sql(
+      'DELETE FROM transactions WHERE digest=? AND expires>? RETURNING verifier',
+      await digest(JSON.stringify([q.get('state'), bind])),
+      Date.now(),
+    )
+    .first();
+  if (!row) return failed('transaction');
+  const { verifier, client_id, redirect_uri } = JSON.parse(row.verifier);
+  if (
+    client_id !== client ||
+    redirect_uri !== redirect ||
+    typeof verifier !== 'string' ||
+    !/^[a-f0-9]{64}$/.test(verifier)
+  )
+    return failed('transaction');
+  if (q.has('error'))
+    return failed(
+      q.getAll('error').length === 1 && q.get('error').trim() && !q.has('code') ? 'denied' : 'transaction',
+    );
+  if (q.getAll('code').length !== 1 || !q.get('code').trim()) return failed('transaction');
+  const d = await discovery();
+  const r = await fetch(d.token_endpoint, {
+    method: 'POST',
+    redirect: 'error',
+    body: new URLSearchParams({
+      client_id,
+      redirect_uri,
+      grant_type: 'authorization_code',
+      code: q.get('code'),
+      code_verifier: verifier,
+    }),
+  });
+  ensure(r.ok, '授权码兑换失败', r.status >= 500 ? 503 : 401);
+  const tokens = await r.json();
+  ensure(
+    typeof tokens?.id_token === 'string' &&
+      typeof tokens.access_token === 'string' &&
+      tokens.access_token.length > 0 &&
+      typeof tokens.token_type === 'string' &&
+      tokens.token_type.toLowerCase() === 'bearer',
+    '登录凭据无效',
+    401,
+  );
+  const { payload, protectedHeader } = await jwtVerify(
+    tokens.id_token,
+    createRemoteJWKSet(new URL(d.jwks_uri)),
+    {
+      issuer,
+      audience: client_id,
+      algorithms: ['RS256'],
+      requiredClaims: ['iat', 'exp', 'sub'],
+      maxTokenAge: '5m',
+    },
+  );
+  ensure(
+    typeof protectedHeader.kid === 'string' &&
+      protectedHeader.kid.trim() &&
+      (protectedHeader.typ === undefined || protectedHeader.typ === 'JWT') &&
+      (payload.tokenType === undefined || payload.tokenType === 'api_key') &&
+      (payload.amr === undefined ||
+        (Array.isArray(payload.amr) && payload.amr.every((m) => typeof m === 'string'))) &&
+      Number.isSafeInteger(payload.iat) &&
+      Number.isSafeInteger(payload.exp) &&
+      typeof payload.sub === 'string' &&
+      payload.sub.trim() &&
+      (!Array.isArray(payload.aud) ||
+        (payload.aud.every((a) => typeof a === 'string') &&
+          (payload.aud.length === 1 || payload.azp === client_id))) &&
+      (payload.azp === undefined || payload.azp === client_id),
+    '身份声明无效',
+    401,
+  );
+  const info = await fetch(d.userinfo_endpoint, {
+    redirect: 'error',
+    headers: { Authorization: 'Bearer ' + tokens.access_token },
+  });
+  ensure(
+    info.ok && (await info.json())?.sub === payload.sub,
+    '用户信息核对失败',
+    info.status >= 500 ? 503 : 401,
+  );
+  const matches = await memberships(db, payload.sub);
+  // NAccount currently marks API key ID tokens with amr, not necessarily tokenType.
+  const apiKey = payload.amr?.includes('api_key') || payload.tokenType === 'api_key';
+  const deadline = apiKey ? Math.min(payload.exp, payload.iat + 300) * 1000 : undefined;
+  return session(db, matches[0], env, deadline);
+}

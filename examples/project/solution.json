@@ -1,0 +1,6 @@
+{
+  "arena": "00000000-0000-4000-8000-000000000000",
+  "language": "python",
+  "sources": ["solution.py"],
+  "stage": "dev"
+}

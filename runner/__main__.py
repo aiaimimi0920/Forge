@@ -1,0 +1,135 @@
+import argparse
+import json
+import os
+import subprocess
+import threading
+import time
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlparse
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+
+from .calibration import calibrate, inventory
+from .judge import evaluate
+from .sandbox import DEFAULT, cancelled
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+def api(op, payload):
+    url = os.environ.get("FORGE_URL", "http://127.0.0.1:8791")
+    u = urlparse(url)
+    if (
+        not u.hostname
+        or u.username is not None
+        or u.password is not None
+        or u.path not in ("", "/")
+        or u.query
+        or u.fragment
+    ):
+        raise ValueError("origin required")
+    if u.scheme != "https" and (
+        u.scheme != "http" or u.hostname not in ("127.0.0.1", "localhost", "::1")
+    ):
+        raise ValueError("HTTPS required")
+    req = Request(
+        url.rstrip("/") + "/api/" + op,
+        json.dumps(payload).encode(),
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": "Bearer " + os.environ["FORGE_KEY"],
+        },
+    )
+    with build_opener(ProxyHandler({}), NoRedirect()).open(req, timeout=25) as r:
+        return json.load(r)
+
+
+def work(call, profiles, cache):
+    hello = inventory(profiles)
+    dependencies = hello["dependencies"]
+    task = call("claim", hello)
+    if not task:
+        return False
+    lease = {k: task[k] for k in ("job", "index", "token")}
+    stop = threading.Event()
+    lost = threading.Event()
+
+    def renew():
+        while not stop.wait(25):
+            try:
+                call("heartbeat", lease)
+            except (URLError, TimeoutError, OSError):
+                lost.set()
+                return
+
+    t = threading.Thread(target=renew, daemon=True)
+    t.start()
+    context = cancelled.set(lost)
+    try:
+        p = task["problem"]
+        if sorted(p.get("dependencies", [])) != sorted(dependencies.get(p["profile"], [])):
+            raise ValueError("profile mismatch")
+        image = profiles[p["profile"]]
+        cache_key = (
+            image,
+            task["sourceHash"],
+            json.dumps(p.get("sdk")),
+            p["timeMs"],
+            tuple(p.get("dependencies", [])),
+        )
+
+        def save(frame):
+            call("checkpoint", dict(**lease, **frame))
+
+        report = evaluate(
+            p, task["test"], task["source"], image, cache, cache_key, task.get("resume"), save
+        )
+    finally:
+        cancelled.reset(context)
+        stop.set()
+        t.join()
+    if not lost.is_set():
+        call("result", dict(**lease, report=report))
+        print(task["job"], task["index"], report["status"], flush=True)
+    return True
+
+
+def images():
+    tags = json.loads(os.environ.get("FORGE_IMAGES", json.dumps({"standard": DEFAULT})))
+    return {
+        k: subprocess.check_output(
+            ["docker", "image", "inspect", "--format", "{{.Id}}", v], text=True
+        ).strip()
+        for k, v in tags.items()
+    }
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--once", action="store_true")
+    parser.add_argument("--calibrate", metavar="PROFILE")
+    args = parser.parse_args()
+    cache = {}
+    profiles = images()
+    if args.calibrate:
+        record = calibrate(api, profiles, args.calibrate)
+        print(json.dumps(record))
+        raise SystemExit(0 if record["stable"] else 1)
+    while True:
+        try:
+            worked = work(api, profiles, cache)
+        except HTTPError as e:
+            if e.code not in (409, 429, 503) or args.once:
+                raise
+            worked = False
+        except (URLError, TimeoutError):
+            if args.once:
+                raise
+            print("connection unavailable", flush=True)
+            worked = False
+        if args.once:
+            break
+        if not worked:
+            time.sleep(5)

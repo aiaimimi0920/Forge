@@ -1,0 +1,76 @@
+@media (max-width: 850px) {
+  body {
+    grid-template-columns: 1fr;
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+  aside {
+    display: grid;
+    grid-template-columns: auto 1fr auto;
+    align-items: center;
+  }
+  .brand,
+  .account {
+    border: 0;
+    padding: 0 12px;
+    font-size: 17px;
+  }
+  .account span,
+  .switch label {
+    display: none;
+  }
+  .switch {
+    padding: 8px;
+    min-width: 0;
+  }
+  nav {
+    display: flex;
+    grid-column: 1/-1;
+    grid-row: 2;
+    overflow: auto;
+  }
+  nav button {
+    white-space: nowrap;
+    width: auto;
+    flex-shrink: 0;
+  }
+  nav i {
+    display: none;
+  }
+  header {
+    height: 50px;
+    padding: 0 14px;
+  }
+  main {
+    padding: 18px 12px;
+  }
+  .summary {
+    grid-template-columns: 1fr 1fr;
+  }
+  .summary > section {
+    padding: 10px;
+  }
+  .summary b {
+    font-size: 22px;
+  }
+  .split {
+    grid-template-columns: 1fr;
+  }
+  h1 {
+    font-size: 21px;
+  }
+  .brand svg {
+    width: 23px;
+  }
+  .account {
+    padding: 0 7px;
+  }
+  .account button {
+    font-size: 13px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  * {
+    transition: none !important;
+    animation: none !important;
+  }
+}

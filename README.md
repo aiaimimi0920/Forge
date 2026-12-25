@@ -1,0 +1,58 @@
+# Forge · 算法熔炉
+
+面向工程问题的竞赛、评测和算法研发工作台。当前是 **0.1.0-dev.1 开发版**，不是 V0.1.0 正式发布。仓库仅包含平台源码、文档、合成测试和原创示范题，私有题库与运行数据独立存放。
+
+[题目与接口](docs/CONTRACT.md) · [研发与部署](docs/OPERATIONS.md) · [验收记录与缺口](docs/ACCEPTANCE.md)
+
+## 本机试用
+
+在仓库根目录执行。准备 Node.js ≥22.19、Python 3.12 和能运行 Linux 容器的 Docker。控制面不要求 Docker；只有本地评测和对应测试需要它。开发库和对象存储都在本机 `.wrangler/`。
+
+```powershell
+npm ci
+node tools/init.js
+npm run db
+npm run dev
+```
+
+`tools/init.js` 只在首次初始化时运行，不覆盖已有 `.dev.vars`。已有环境升级前先备份，运行 `npm run db` 应用待处理迁移（含 0002、0003），不重建数据库；旧会话可能需要重新登录。打开 [本机工作台](http://127.0.0.1:8791)，点“登录”，在本机私下填入该文件中 `FORGE_ADMIN_KEY` 等号右侧的值。不要把文件内容贴入聊天或日志。仅监听本机，不把 Wrangler 开发端口暴露到局域网。
+
+### 直接体验八题
+
+先确认已在本机准备可信镜像 `rust:1.98.0-bookworm`，包含 `python3`、`g++`、`rustc`；Runner 使用 `--pull=never`。另开本机终端，运行：
+
+```powershell
+docker image inspect rust:1.98.0-bookworm --format '{{.Id}}'
+npm run e2e
+```
+
+刷新工作台，选择最新的“实验场 · …”。测试通过正常接口建私有项目，生成八份题目、审核发布、开赛、提交改进解、隔离实评、核对榜单，并对 F002 另做终测、泛化、归档和导出。测试不向生产写入，也不会常驻 Runner；结束时撤销本次测试授权，项目和成绩留供查看。每次运行都会建新项目。
+
+### 自己开一场比赛
+
+1. 新建私有项目。在“节点与授权”签发 `runner`。仅对自己控制且能接触私有源码和隐藏测试的主机设置 `trusted: true`。将只显示一次的节点密钥通过私有环境变量 `FORGE_KEY` 传给独立进程，**不要用管理员密钥运行节点**。本机默认地址即可，远程需指定 HTTPS origin `FORGE_URL`。F005 还需管理员批准 `calibrated: true`，在空闲节点上运行 `python -B -m runner --calibrate standard` 并确认结果稳定。
+2. 在节点执行 `python -B -m runner`，按 Ctrl+C 停止；`--once` 最多领取一个用例。没有合适节点时保持排队。测试生成的 F005 已固定到原测试节点；若要重跑需以新校准节点 ID 重新发布并创建竞赛。
+3. 在项目根运行下列命令。生成器写入忽略目录，不覆盖旧数据。F005 还要在编号后传节点 UUID。
+
+```powershell
+python -B -m examples F002
+node tools/forge.js validate private/F002/problem.json
+python -B -m runner.local private/F002/problem.json private/F002/improved.json
+```
+
+4. “题库与版本 → 新建题目”导入 `problem.json`，保存后审核发布，基于发布版本创建竞赛。在“竞赛与排名”提交 `improved.json` 的 JSON 内容。可先做开发评测，再单独提交正式评测。
+5. 在“评测与实验”查看进度、分数、源码差异和父版本。管理员可以选择已完成的正式提交执行“独立终测”。终测和泛化均成功后，点击终测行的“归档”，再到“算法仓库”下载。
+6. 在“研发任务”选择正式成绩作为起点，或用 `agent` 从指定场次的题面开始。非模型任务可手动推进，或让 `node tools/director.js <任务UUID>` 持续推进。自动调用模型与云操作都需要额外授权，参阅运行手册。只验证流程可用 `python -B -m tests.evolution`，它使用固定提案，不访问模型。
+
+## 目录
+
+| 位置 | 职责 |
+|---|---|
+| `server/`、`migrations/` | Worker API、项目权限、D1 状态与并发控制、R2 快照、评分、调度、搜索 |
+| `web/` | 七个工作区、暗色与浅色主题、移动宽度布局 |
+| `runner/` | 领取租约、心跳、Docker 编译与执行、独立裁判、开发集本地运行 |
+| `tools/` | 题目工程打包、CLI、MCP stdio、研发与云调度客户端 |
+| `examples/` | 原创生成器、参考解、错误解、函数型工程、独立导出消费示例 |
+| `.sba/` | SpringBok 声明与部署适配器，非上线凭据 |
+
+**安全边界**：只适合受控的内部环境试用。管理员、Runner 和有权代表参赛身份发起研发的 director 均须可信。未完成针对恶意参赛者的生产安全审查。不要提交 `private/`、`.dev.vars`、私有数据、算法包或备份；公开题面、样例与 SDK 中不应包含秘密。

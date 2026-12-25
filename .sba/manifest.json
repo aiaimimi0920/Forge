@@ -1,0 +1,34 @@
+{
+  "schemaVersion": 3,
+  "id": "forge-arena",
+  "name": "Forge · 算法熔炉",
+  "version": "0.0.10",
+  "entrypoint": "entry.mjs",
+  "runtime": {
+    "runner": "ubuntu-24.04",
+    "powershell": "7.6.9",
+    "python": "3.12",
+    "node": "22"
+  },
+  "actions": {
+    "deploy": {
+      "timeoutSeconds": 600
+    },
+    "update": {
+      "timeoutSeconds": 600
+    },
+    "verify": {
+      "timeoutSeconds": 600
+    },
+    "preview": {
+      "timeoutSeconds": 600
+    },
+    "destroy-preview": {
+      "timeoutSeconds": 600
+    }
+  },
+  "secrets": [
+    "CLOUDFLARE_API_TOKEN",
+    "FORGE_ADMIN_KEY"
+  ]
+}

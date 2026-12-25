@@ -1,0 +1,28 @@
+{
+  "name": "forge-arena",
+  "version": "0.1.0-dev.1",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.19"
+  },
+  "scripts": {
+    "dev": "wrangler dev --local --ip 127.0.0.1 --port 8791 --show-interactive-dev-session=false",
+    "db": "wrangler d1 migrations apply DB --local",
+    "build": "wrangler deploy --dry-run --outdir dist",
+    "test": "node --test tests/*.test.js && python -B -m unittest discover -s tests",
+    "forge": "node tools/forge.js",
+    "mcp": "node tools/mcp.js",
+    "e2e": "python -B -m tests.e2e"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.3",
+    "jose": "6.3.1",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "playwright-core": "1.66.1",
+    "prettier": "3.8.1",
+    "wrangler": "4.177.0"
+  }
+}

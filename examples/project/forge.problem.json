@@ -1,0 +1,8 @@
+{
+  "code": "DELTAS",
+  "title": "增量脉冲",
+  "type": "standard",
+  "languages": ["python"],
+  "interface": "function",
+  "assets": {"statement": "statement.md", "cases": "cases.json", "sdk": {"python": ["main.py"]}}
+}

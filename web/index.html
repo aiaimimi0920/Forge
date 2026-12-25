@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Forge · 算法熔炉</title>
+    <link rel="icon" href="/icon.svg" />
+    <link rel="stylesheet" href="/forge.css" />
+    <link rel="stylesheet" href="/responsive.css" />
+    <script type="module" src="/app.js"></script>
+  </head>
+  <body>
+    <aside>
+      <div class="brand">
+        <svg width="31" height="31" viewBox="0 0 32 32" aria-hidden="true">
+          <path fill="currentColor" d="M2 3H31L25 10H2ZM2 13H24L18 20H9V26L2 32Z" /></svg
+        >Forge
+      </div>
+      <div class="switch">
+        <label for="project">项目空间</label
+        ><select id="project"></select
+        ><button id="create" aria-label="新建项目" hidden>＋</button>
+      </div>
+      <nav></nav>
+      <div class="account"><span id="user"></span><button id="auth">登录</button></div>
+    </aside>
+    <section id="shell">
+      <header>
+        <div id="crumb"></div>
+        <button id="reload">↻ 刷新</button><button id="theme">切换主题</button>
+      </header>
+      <div role="alert" id="error" hidden></div>
+      <main tabindex="-1"></main>
+    </section>
+    <dialog aria-labelledby="title">
+      <div class="bar">
+        <h2 id="title"></h2>
+        <button id="close" aria-label="关闭">×</button>
+      </div>
+      <form>
+        <div id="fields"></div>
+        <div role="alert" id="issue"></div>
+        <footer>
+          <button type="button" id="back">返回</button><button class="primary" id="save">确认</button>
+        </footer>
+      </form>
+    </dialog>
+  </body>
+</html>

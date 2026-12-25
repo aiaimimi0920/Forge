@@ -1,0 +1,72 @@
+{
+  "schemaVersion": 2,
+  "target": "cloudflare-workers",
+  "accountPath": ["accountId"],
+  "accountMode": "single",
+  "accounts": [
+    {
+      "key": "runtime",
+      "label": "Cloudflare",
+      "path": ["accountId"],
+      "secret": "CLOUDFLARE_API_TOKEN"
+    }
+  ],
+  "defaults": {
+    "server": { "naccountClientId": "" },
+    "database": {},
+    "bucket": {}
+  },
+  "fields": [
+    {
+      "path": ["server", "name"],
+      "label": "Worker",
+      "type": "text",
+      "required": true,
+      "template": "{instance}-forge"
+    },
+    {
+      "path": ["server", "url"],
+      "label": "Workers.dev origin",
+      "type": "text",
+      "required": true,
+      "template": "https://{instance}-forge.{subdomain:runtime}.workers.dev"
+    },
+    {
+      "path": ["server", "naccountClientId"],
+      "label": "NAccount Client ID",
+      "type": "text",
+      "required": false,
+      "template": null
+    }
+  ],
+  "resources": [
+    {
+      "key": "database",
+      "label": "database",
+      "kind": "d1",
+      "idPath": ["database", "id"],
+      "namePath": ["database", "name"],
+      "account": "runtime",
+      "nativeAccount": "runtime",
+      "nameTemplate": "{instance}-forge-database"
+    },
+    {
+      "key": "bucket",
+      "label": "bucket",
+      "kind": "r2",
+      "idPath": ["bucket", "id"],
+      "namePath": null,
+      "account": "runtime",
+      "nativeAccount": "runtime",
+      "nameTemplate": "{instance}-forge-bucket"
+    }
+  ],
+  "targets": [
+    {
+      "kind": "worker",
+      "path": ["server", "name"],
+      "account": "runtime"
+    }
+  ],
+  "applicationSecrets": ["FORGE_ADMIN_KEY"]
+}
