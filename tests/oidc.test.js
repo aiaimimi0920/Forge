@@ -1,84 +1,13 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
-import { exportJWK, generateKeyPair, SignJWT } from 'jose';
+import { generateKeyPair } from 'jose';
 import { resolve } from '../server/auth.js';
 import worker from '../server/index.js';
-import { setup } from './database.js';
 import { checkLogin } from './managed-oidc.js';
+import { origin, client, redirect, issuer, discovery, metadata, fixture } from './oidc-fixture.js';
 
-const origin = 'https://forge.example.invalid',
-  client = 'forge-fixture',
-  redirect = origin + '/auth/callback',
-  issuer = 'https://auth.aiaimimi.com',
-  discovery = issuer + '/.well-known/openid-configuration';
-const metadata = {
-  issuer,
-  token_endpoint_auth_methods_supported: ['none'],
-  code_challenge_methods_supported: ['S256'],
-  authorization_endpoint: issuer + '/authorize',
-  token_endpoint: issuer + '/token',
-  jwks_uri: issuer + '/keys',
-  userinfo_endpoint: issuer + '/userinfo',
-};
-const { privateKey, publicKey } = await generateKeyPair('RS256');
-const kid = 'fixture',
-  jwk = { ...(await exportJWK(publicKey)), kid };
 const expiredTx = 'tx=; Path=/; HttpOnly; SameSite=Lax; Secure; Max-Age=0';
-
-async function fixture(t, options = {}) {
-  const { sqlite, db, env } = setup(t);
-  Object.assign(env, { FORGE_ORIGIN: origin, NACCOUNT_CLIENT_ID: client });
-  const now = Math.floor(Date.now() / 1000),
-    clock = { ms: now * 1000 + 250 };
-  t.mock.method(Date, 'now', () => clock.ms);
-  const subject = 'subject-A';
-  const grants = ['alpha', 'beta'].map((scope) => db.create('identity', scope, { subject, role: 'member' }));
-  grants[1].created++;
-  await db.save(...grants);
-  const claims = { iss: issuer, aud: client, azp: client, sub: subject, iat: now, exp: now + 600 };
-  const requests = [];
-  t.mock.method(globalThis, 'fetch', async (url, init) => {
-    const request = new Request(url, init);
-    requests.push(request);
-    switch (request.url) {
-      case discovery:
-        return Response.json({ ...metadata, ...options.metadata });
-      case metadata.token_endpoint: {
-        const id_token = await new SignJWT({ ...claims, ...options.claims })
-          .setProtectedHeader({ alg: 'RS256', typ: 'JWT', kid, ...options.header })
-          .sign(options.key ?? privateKey);
-        return Response.json({
-          id_token,
-          token_type: 'Bearer',
-          access_token: 'offline-access',
-          ...options.tokens,
-        });
-      }
-      case metadata.jwks_uri:
-        return Response.json({ keys: [jwk] });
-      case metadata.userinfo_endpoint:
-        return Response.json({ sub: subject, ...options.info });
-      default:
-        throw new Error('Unexpected request in offline OIDC test');
-    }
-  });
-  const get = (path, cookie = '') =>
-    worker.fetch(new Request(env.FORGE_ORIGIN + path, { headers: { cookie } }), env);
-  async function start() {
-    const r = await get('/auth/login');
-    assert.equal(r.status, 302);
-    const url = new URL(r.headers.get('location'));
-    assert.equal(url.origin + url.pathname, metadata.authorization_endpoint);
-    const cookie = r.headers.get('set-cookie');
-    assert.match(cookie, /^tx=[a-f0-9]{64}; Path=\/; HttpOnly; SameSite=Lax; Secure; Max-Age=300$/);
-    const query = Object.fromEntries(url.searchParams);
-    const finish = (result = 'code=offline-code', bind = cookie.split(';')[0]) =>
-      get('/auth/callback?state=' + query.state + '&' + result, bind);
-    return { query, finish };
-  }
-  return { env, db, sqlite, grants, now, clock, get, start, claims, requests };
-}
 
 async function rejected(f, response, reason, status) {
   assert.equal(response.status, 303);
@@ -127,11 +56,10 @@ test('public client can be bound once, only by admin bearer at the configured or
   assert.equal((await me()).naccount, false);
   assert.equal((await f.get('/auth/login')).status, 403);
   assert.equal((await post(path, data)).status, 403);
-  const login = await post('/auth/session', {}, grant);
-  const Cookie = login.headers.get('set-cookie').split(';')[0];
+  const Cookie = 'forge=unbound';
   assert.equal((await post(path, data, { Cookie })).status, 403);
   assert.equal((await post(path, data, { Cookie, Authorization: '' })).status, 401);
-  assert.equal((await post('/auth/session', {}, { Cookie, Authorization: '' })).status, 401);
+  assert.equal((await post('/auth/session', {}, grant)).status, 404);
   assert.equal((await post(path, data, grant, 'https://other.invalid')).status, 403);
   for (const invalid of [{ clientId: 'bad id' }, { callback: redirect + '/' }, { secret: 'forbidden' }])
     assert.equal((await post(path, { ...data, ...invalid }, grant)).status, 422);
@@ -144,7 +72,18 @@ test('public client can be bound once, only by admin bearer at the configured or
   assert.equal((await me('https://other.invalid')).naccount, false);
   const { query, finish } = await f.start();
   assert.equal(query.client_id, client);
-  assert.equal((await finish()).headers.get('location'), '/');
+  const response = await finish();
+  assert.equal(response.headers.get('location'), '/');
+  const headers = { Cookie: response.headers.getSetCookie()[0].split(';')[0] };
+  const profile = async () => (await post('/api/me', {}, headers)).json();
+  assert.equal((await profile()).role, 'member');
+  f.env.NACCOUNT_CLIENT_ID = 'replacement';
+  assert.deepEqual(await profile(), { role: 'guest', naccount: true });
+  delete f.env.NACCOUNT_CLIENT_ID;
+  f.sqlite.exec(
+    `UPDATE records SET data=json_set(data,'$.callback','https://other.invalid/auth/callback') WHERE id='naccount-client'`,
+  );
+  assert.deepEqual(await profile(), { role: 'guest', naccount: false });
   const events = f.sqlite.prepare("SELECT * FROM audit WHERE operation='naccount'").all();
   assert.equal(events.length, 1);
   assert.equal(events[0].actor, 'admin');
@@ -164,7 +103,7 @@ test('OIDC uses a public S256 client, verifies the ID token and userinfo, and co
   assert.equal(clear, expiredTx);
   assert.match(session, /^forge=[a-f0-9]{64}; Path=\/; HttpOnly; SameSite=Lax; Secure; Max-Age=28800$/);
   const row = f.sqlite.prepare('SELECT identity,expires FROM sessions').get();
-  assert.equal(row.identity, f.grants[0].id);
+  assert.equal(row.identity, f.grants[0].id + ':oidc:' + client);
   assert.equal(row.expires, f.clock.ms + 28800000);
   await rejected(f, replay, 'transaction', 400);
   assert.deepEqual(
@@ -378,6 +317,11 @@ test('OIDC viewer stays in one private project and loses access on logout and re
   assert.equal(grant.canRotate, false);
   assert(!('subject' in grant || 'token' in grant));
   const viewer = await login();
+  f.env.NACCOUNT_CLIENT_ID = 'different-client';
+  assert.equal((await (await post('/api/me', viewer)).json()).role, 'guest');
+  delete f.env.NACCOUNT_CLIENT_ID;
+  assert.equal((await (await post('/api/me', viewer)).json()).role, 'guest');
+  f.env.NACCOUNT_CLIENT_ID = client;
   const me = await (await post('/api/me', viewer)).json();
   assert.equal(me.id, grant.id);
   assert.equal(me.role, 'viewer');
@@ -388,7 +332,8 @@ test('OIDC viewer stays in one private project and loses access on logout and re
   assert.equal((await post('/api/revoke', viewer, { id: grant.id })).status, 403);
   const logout = await post('/auth/logout', viewer);
   assert.equal(logout.status, 204);
-  assert.match(logout.headers.get('set-cookie'), /^forge=; .*Max-Age=0$/);
+  assert.match(logout.headers.getSetCookie()[0], /^forge=; .*Max-Age=0$/);
+  assert.equal(logout.headers.getSetCookie()[1], expiredTx);
   assert.equal((await post('/api/workspace', viewer, scope)).status, 403);
   const renewed = await login();
   assert.equal((await post('/api/workspace', renewed, scope)).status, 200);

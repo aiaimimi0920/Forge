@@ -3,9 +3,11 @@
 param(
     [Parameter(ParameterSetName='Open')][switch]$Check,
     [Parameter(ParameterSetName='Pin', Mandatory)][string]$PinOrigin,
-    [Parameter(ParameterSetName='Verify', Mandatory)][string]$Project,
+    [Parameter(ParameterSetName='Baseline', Mandatory)][switch]$Baseline,
+    [Parameter(ParameterSetName='Baseline', Mandatory)][Parameter(ParameterSetName='Verify', Mandatory)][string]$Project,
     [Parameter(ParameterSetName='Verify', Mandatory)][string]$Proof,
-    [Parameter(ParameterSetName='Verify', Mandatory)][Parameter(ParameterSetName='Open')][string]$Revision
+    [Parameter(ParameterSetName='Provision', Mandatory)][string]$AdminConfig,
+    [Parameter(ParameterSetName='Baseline', Mandatory)][Parameter(ParameterSetName='Provision', Mandatory)][Parameter(ParameterSetName='Verify', Mandatory)][Parameter(ParameterSetName='Open')][string]$Revision
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -14,6 +16,15 @@ $root = Join-Path $env:LOCALAPPDATA 'Forge'
 $binding = Join-Path $root 'production-domain.dpapi'
 $keyPath = Join-Path $root 'production-admin.dpapi'
 $production = 'https://forge.aiaimimi.com'
+if ($PSCmdlet.ParameterSetName -eq 'Open') {
+    if ($Revision -and $Revision -cnotmatch '\A[a-f0-9]{40}\z') { throw 'Invalid revision.' }
+    $argv = @((Join-Path $PSScriptRoot 'managed-window.js'), $production)
+    if ($Revision) { $argv += $Revision }
+    & node.exe @argv
+    if ($LASTEXITCODE -ne 0) { throw 'Forge sign-in check failed.' }
+    if (!$Check) { Start-Process -FilePath "$production/auth/login" }
+    return
+}
 $utf8 = [Text.UTF8Encoding]::new($false, $true)
 $cipher = [IO.File]::ReadAllText($keyPath, $utf8)
 $entropy = [Security.Cryptography.SHA256]::HashData($utf8.GetBytes('Forge site v1:' + $cipher))
@@ -30,8 +41,8 @@ $bytes = [Security.Cryptography.ProtectedData]::Unprotect([IO.File]::ReadAllByte
 $origin = $utf8.GetString($bytes)
 if ($origin -cne $production) { throw 'Invalid site binding.' }
 $verify = $PSCmdlet.ParameterSetName -eq 'Verify'
-if ($verify -and ($Project -cnotmatch '\A[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}\z' -or
-    $Proof -cnotmatch '\A[a-f0-9]{64}\z')) { throw 'Expected a project UUID and preservation proof.' }
+if (($verify -or $Baseline) -and $Project -cnotmatch '\A[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}\z') { throw 'Expected a project UUID.' }
+if ($verify -and $Proof -cnotmatch '\A[a-f0-9]{64}\z') { throw 'Expected a preservation proof.' }
 $web = @{
     MaximumRedirection = 0; TimeoutSec = 30; NoProxy = $true
     UserAgent = 'Forge-Desktop/0.1'; SkipHttpErrorCheck = $true
@@ -44,47 +55,53 @@ if ($site.service -cne 'forge' -or $site.ready -isnot [bool] -or !$site.ready -o
     throw 'Unexpected Forge deployment.'
 }
 
-# Only the temporary session crosses the private stdin pipe. Neither process inherits account secrets.
-$exe = if ($verify) { 'python.exe' } else { 'node.exe' }
-$psi = [Diagnostics.ProcessStartInfo]::new((Get-Command $exe -CommandType Application | Select-Object -First 1).Source)
+if ($PSCmdlet.ParameterSetName -eq 'Provision') {
+    $inputFile = Get-Item -LiteralPath $AdminConfig
+    if ($inputFile.PSIsContainer -or $inputFile.Length -gt 2048 -or $inputFile.FullName -notlike 'C:\*') { throw 'Expected a local JSON file.' }
+    $body = [IO.File]::ReadAllText($inputFile.FullName, $utf8)
+    try { $config = ConvertFrom-Json -InputObject $body -AsHashtable -NoEnumerate }
+    catch { throw 'Invalid administrator configuration JSON.' }
+    if ($config -isnot [Collections.IDictionary] -or ($config.Count -ne 0 -and
+        ($config.Count -ne 2 -or $config.Keys -cnotcontains 'rev' -or $config.Keys -cnotcontains 'subject' -or
+        $config.rev -isnot [long] -or $config.rev -lt 0 -or ($null -ne $config.subject -and
+        ($config.subject -isnot [string] -or $config.subject -cnotmatch '\A[^\s\p{Cc}]{1,255}\z'))))) {
+        throw 'Expected {} or a revision and an exact NAccount subject (null to revoke).'
+    }
+    $body = ConvertTo-Json -InputObject $config -Compress
+    $secret = ConvertTo-SecureString -String $cipher
+    try {
+        $reply = Invoke-WebRequest @web -Uri "$origin/api/naccountadmin" -Method Post -Authentication Bearer -Token $secret -ContentType 'application/json' -Body ($utf8.GetBytes($body))
+    } finally { $secret.Dispose() }
+    if ($reply.StatusCode -ne 200) { throw "Admin configuration HTTP $($reply.StatusCode). Check status before retrying." }
+    $reply.Content | ConvertFrom-Json | Select-Object rev,bound,active
+    return
+}
+
+# Only the existing read-only verification harness receives the management
+# credential via private stdin. No browser or browser session is involved.
+$psi = [Diagnostics.ProcessStartInfo]::new((Get-Command python.exe -CommandType Application | Select-Object -First 1).Source)
 $psi.WorkingDirectory = Split-Path $PSScriptRoot -Parent
 $psi.UseShellExecute = $false
 $psi.RedirectStandardInput = $true
+$psi.RedirectStandardOutput = $true
 $psi.StandardInputEncoding = $utf8
 $psi.Environment.Clear()
 foreach ($name in @('PATH','PATHEXT','SystemRoot','WINDIR','SystemDrive','TEMP','TMP','USERPROFILE',
     'LOCALAPPDATA','APPDATA','PROGRAMDATA','ProgramFiles','ProgramFiles(x86)','HOMEDRIVE','HOMEPATH','COMSPEC')) {
     if ($value = [Environment]::GetEnvironmentVariable($name)) { $psi.Environment[$name] = $value }
 }
-if ($verify) {
-    $argv = @('-B','-m','tests.managed','--origin',$origin,'--sha',$Revision,'--action','verify',
-        '--session','--project',$Project,'--proof',$Proof)
-} else {
-    $argv = @('tools/managed-window.js', $origin)
-    if ($Check) { $argv += '--check' }
-}
+$argv = @('-B','-m','tests.managed','--origin',$origin,'--sha',$Revision,'--project',$Project)
+if ($Baseline) { $argv += @('--action','baseline') }
+else { $argv += @('--action','verify','--proof',$Proof) }
 foreach ($arg in $argv) { $psi.ArgumentList.Add($arg) }
 $secret = ConvertTo-SecureString -String $cipher
 try {
-    $reply = Invoke-WebRequest @web -Uri "$origin/auth/session" -Method Post -SessionVariable login -Authentication Bearer -Token $secret
-} finally { $secret.Dispose() }
-if ($reply.StatusCode -ne 204) { throw "Forge rejected the login: HTTP $($reply.StatusCode)." }
-$cookie = $login.Cookies.GetCookies([uri]$origin)['forge']
-if (!$cookie -or !$cookie.Secure -or !$cookie.HttpOnly -or $cookie.Path -cne '/' -or
-    $cookie.Domain -cne ([uri]$origin).Host -or $cookie.Value -cnotmatch '\A[a-f0-9]{64}\z') {
-    throw 'Missing or invalid Forge session.'
-}
-$session = [Microsoft.PowerShell.Commands.WebRequestSession]::new()
-$session.Cookies.Add([uri]$origin, $cookie)
-try {
     $child = [Diagnostics.Process]::Start($psi)
     try {
-        try { $child.StandardInput.WriteLine($cookie.Value) } finally { $child.StandardInput.Close() }
+        try { $child.StandardInput.WriteLine([Net.NetworkCredential]::new('', $secret).Password) } finally { $child.StandardInput.Close() }
+        $receipt = $child.StandardOutput.ReadToEnd()
         $child.WaitForExit()
-        if ($child.ExitCode -ne 0) { throw 'Forge session operation failed.' }
+        if ($child.ExitCode -ne 0) { throw 'Forge verification failed.' }
+        $receipt.TrimEnd()
     } finally { $child.Dispose() }
-} finally {
-    $logout = Invoke-WebRequest @web -Uri "$origin/auth/logout" -WebSession $session -Method Post
-    if ($logout.StatusCode -ne 204) { throw 'Forge logout was not confirmed.' }
-    Write-Output 'Forge session closed.'
-}
+} finally { $secret.Dispose() }

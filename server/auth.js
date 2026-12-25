@@ -1,6 +1,6 @@
 import { jwtVerify, createRemoteJWKSet, errors } from 'jose';
 import { Fault, ensure, secret, digest } from './db.js';
-import { loginClient } from './naccount.js';
+import { adminBinding, loginClient } from './naccount.js';
 const issuer = 'https://auth.aiaimimi.com';
 const cookie = (req, name) =>
   req.headers
@@ -11,6 +11,7 @@ const cookie = (req, name) =>
 const flags = '; Path=/; HttpOnly; SameSite=Lax; Secure; Max-Age=';
 const remaining = (expires) => Math.max(0, Math.floor((expires - Date.now()) / 1000));
 const admin = { id: 'admin', role: 'admin', name: '管理员' };
+const projectSession = (id, client) => id + ':oidc:' + client;
 export async function resolve(req, env, db) {
   const header = req.headers.get('Authorization');
   if (header !== null) {
@@ -27,19 +28,30 @@ export async function resolve(req, env, db) {
   }
   const token = cookie(req, 'forge');
   if (!token) return { role: 'guest' };
+  // Read the session, public client and project grant in one D1 snapshot. Match
+  // only an indexed record ID here; the complete session marker is checked below.
   const row = await db
-    .sql('SELECT identity FROM sessions WHERE digest=? AND expires>?', await digest(token), Date.now())
+    .sql(
+      `SELECT s.identity, i.*, c.data AS clientConfig FROM sessions s
+       LEFT JOIN records i ON i.id=substr(s.identity,1,instr(s.identity,':')-1) AND i.kind='identity'
+       LEFT JOIN records c ON c.id='naccount-client' AND c.kind='config' AND c.scope='root'
+       WHERE s.digest=? AND s.expires>?`,
+      await digest(token),
+      Date.now(),
+    )
     .first();
   if (!row) return { role: 'guest' };
-  if (row.identity.startsWith('admin:'))
-    return env.FORGE_ADMIN_KEY?.length >= 32 &&
-      row.identity === 'admin:' + (await digest(env.FORGE_ADMIN_KEY))
-      ? admin
-      : { role: 'guest' };
-  if (row.identity === 'admin') return { role: 'guest' };
-  const [identity, version] = row.identity.split(':');
-  const user = await db.get('identity', identity);
-  return user.revoked || (user.digest && user.digest !== version) ? { role: 'guest' } : user;
+  const client = await loginClient(req, env, db, row.clientConfig);
+  // Never accept legacy admin:<digest> or project-key sessions, even before expiry.
+  if (row.identity.startsWith('naccount-admin:')) {
+    const binding = await adminBinding(db, client);
+    return row.identity === binding?.identity ? admin : { role: 'guest' };
+  }
+  if (!row.id || !client || row.identity !== projectSession(row.id, client)) return { role: 'guest' };
+  const user = db.decode(row);
+  return user.subject && !user.digest && !user.revoked && ['viewer', 'member', 'author'].includes(user.role)
+    ? user
+    : { role: 'guest' };
 }
 export async function memberships(db, subject) {
   ensure(typeof subject === 'string' && subject.trim().length > 0);
@@ -53,18 +65,14 @@ export async function memberships(db, subject) {
   ensure(grants.length && new Set(grants.map((g) => g.scope)).size === grants.length, '请管理员核对主体授权');
   return grants;
 }
-async function session(db, user, env, deadline) {
+async function session(db, identity, deadline) {
   const value = secret();
   if (deadline !== undefined) ensure(remaining(deadline) > 0, '登录凭据已过期', 401);
   await db
     .sql(
       'INSERT INTO sessions VALUES(?,?,?)',
       await digest(value),
-      user.role === 'admin'
-        ? 'admin:' + (await digest(env.FORGE_ADMIN_KEY))
-        : user.digest
-          ? user.id + ':' + user.digest
-          : user.id,
+      identity,
       deadline ?? Date.now() + 28800000,
     )
     .run();
@@ -121,34 +129,23 @@ export function loginFailurePage(path) {
 }
 export async function auth(req, env, db, user) {
   const u = new URL(req.url);
-  if (u.pathname === '/auth/session') {
-    ensure(
-      req.method === 'POST' &&
-        user.role !== 'guest' &&
-        user.role !== 'runner' &&
-        req.headers.has('Authorization'),
-    );
-    const response = await session(db, user, env);
-    return new Response(null, { status: 204, headers: { 'Set-Cookie': response.headers.get('Set-Cookie') } });
-  }
+  ensure(!req.headers.has('Authorization'));
   if (u.pathname.startsWith('/auth/switch/')) {
     ensure(
-      req.method === 'POST' &&
-        req.headers.get('Origin') === u.origin &&
-        !req.headers.has('Authorization') &&
-        cookie(req, 'forge') &&
-        user.subject,
+      req.method === 'POST' && req.headers.get('Origin') === u.origin && cookie(req, 'forge') && user.subject,
     );
     const target = (await memberships(db, user.subject)).find((g) => u.pathname === '/auth/switch/' + g.id);
     ensure(target && target.id !== user.id);
+    const client = await loginClient(req, env, db);
+    ensure(client);
     const value = secret();
     const row = await db
       .sql(
         'UPDATE sessions SET digest=?, identity=? WHERE digest=? AND identity=? AND expires>? RETURNING expires',
         await digest(value),
-        target.id,
+        projectSession(target.id, client),
         await digest(cookie(req, 'forge')),
-        user.id,
+        projectSession(user.id, client),
         Date.now(),
       )
       .first();
@@ -163,7 +160,9 @@ export async function auth(req, env, db, user) {
   if (u.pathname === '/auth/logout') {
     ensure(req.method === 'POST');
     await db.sql('DELETE FROM sessions WHERE digest=?', await digest(cookie(req, 'forge') || '')).run();
-    return new Response(null, { status: 204, headers: { 'Set-Cookie': 'forge=' + flags + '0' } });
+    return finishCallback(
+      new Response(null, { status: 204, headers: { 'Set-Cookie': 'forge=' + flags + '0' } }),
+    );
   }
   ensure(req.method === 'GET');
   const redirect_uri = env.FORGE_ORIGIN + '/auth/callback';
@@ -212,7 +211,7 @@ export async function auth(req, env, db, user) {
   try {
     const client_id = await loginClient(req, env, db);
     response = client_id
-      ? await callback(db, env, u.searchParams, cookie(req, 'tx'), client_id, redirect_uri)
+      ? await callback(db, u.searchParams, cookie(req, 'tx'), client_id, redirect_uri)
       : failed('transaction');
   } catch (e) {
     if (e instanceof Fault && e.status === 403) response = failed('access');
@@ -225,7 +224,7 @@ export async function auth(req, env, db, user) {
   }
   return finishCallback(response);
 }
-async function callback(db, env, q, bind, client, redirect) {
+async function callback(db, q, bind, client, redirect) {
   if (!bind || q.getAll('state').length !== 1 || !q.get('state')) return failed('transaction');
   const row = await db
     .sql(
@@ -309,9 +308,13 @@ async function callback(db, env, q, bind, client, redirect) {
     '用户信息核对失败',
     info.status >= 500 ? 503 : 401,
   );
-  const matches = await memberships(db, payload.sub);
   // NAccount currently marks API key ID tokens with amr, not necessarily tokenType.
   const apiKey = payload.amr?.includes('api_key') || payload.tokenType === 'api_key';
   const deadline = apiKey ? Math.min(payload.exp, payload.iat + 300) * 1000 : undefined;
-  return session(db, matches[0], env, deadline);
+  if (!apiKey) {
+    const binding = await adminBinding(db, client_id);
+    if (binding && binding.subjectHash === (await digest(payload.sub))) return session(db, binding.identity);
+  }
+  const matches = await memberships(db, payload.sub);
+  return session(db, projectSession(matches[0].id, client_id), deadline);
 }

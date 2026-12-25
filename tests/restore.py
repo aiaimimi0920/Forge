@@ -97,7 +97,39 @@ def verify(folder, env, receipt):
             check(all(op in READS for op, _ in case.ops), "unexpected write")
 
 
-def exercise(directory):
+def quarantine_restored_auth(run):
+    """Only the disconnected synthetic restore, never the source or production."""
+
+    def status():
+        data = run(
+            "d1",
+            "execute",
+            "DB",
+            "--command",
+            "SELECT (SELECT count(*) FROM sessions) AS sessions,"
+            "(SELECT count(*) FROM transactions) AS transactions,rev,"
+            "json_extract(data,'$.subjectHash') IS NOT NULL AS bound FROM records "
+            "WHERE kind='config' AND scope='root' AND id='naccount-admin'",
+            "--json",
+            folder="restored",
+        )
+        return json.loads(data)[0]["results"]
+
+    check(status() == [dict(sessions=1, transactions=1, rev=1, bound=1)], "auth backup")
+    run(
+        "d1",
+        "execute",
+        "DB",
+        "--command",
+        "DELETE FROM sessions; DELETE FROM transactions; "
+        "UPDATE records SET rev=rev+1,data=json_set(data,'$.subjectHash',NULL) "
+        "WHERE kind='config' AND scope='root' AND id='naccount-admin'",
+        folder="restored",
+    )
+    check(status() == [dict(sessions=0, transactions=0, rev=2, bound=0)], "auth quarantine")
+
+
+def local_sandbox(directory, folders):
     if os.name == "nt":
         check(directory.absolute().drive.upper() == "C:", "local directory required")
     root = directory.resolve()
@@ -108,7 +140,7 @@ def exercise(directory):
     config = json.loads(Path("wrangler.jsonc").read_text(encoding="utf-8"))
     config = {k: config[k] for k in ["name", "compatibility_date", "d1_databases", "r2_buckets"]}
     cli = Path("node_modules/wrangler/bin/wrangler.js").resolve()
-    for target in ["source", "restored"]:
+    for target in folders:
         folder = root / target
         folder.mkdir()
         (folder / "wrangler.json").write_text(json.dumps(config), encoding="utf-8")
@@ -125,6 +157,11 @@ def exercise(directory):
             timeout=60,
         ).stdout
 
+    return root, env, run
+
+
+def exercise(directory):
+    root, env, run = local_sandbox(directory, ["source", "restored"])
     run("d1", "migrations", "apply", "DB", "--force")
     run(
         "d1",
@@ -136,6 +173,17 @@ def exercise(directory):
     with worker(root / "source", env, "seed") as case:
         receipt = case.invoke(BASE + SEED)
         case.assertEqual(case.evaluate.call_count, 3)
+    # A dump may precede logout or an emergency administrator revocation.
+    run(
+        "d1",
+        "execute",
+        "DB",
+        "--command",
+        "INSERT INTO records(id,scope,kind,created,data) VALUES('naccount-admin','root','config',1,"
+        "json_object('clientId','offline','subjectHash','synthetic')); "
+        "INSERT INTO sessions VALUES('synthetic-session','naccount-admin:1',4102444800000); "
+        "INSERT INTO transactions VALUES('synthetic-tx','{}',4102444800000)",
+    )
     run("d1", "export", "DB", "--output", "backup.sql")
     key = "forge-local-private/backup/fixture.sql"
     run("r2", "object", "put", key, "--file", "backup.sql")
@@ -148,6 +196,8 @@ def exercise(directory):
     readback = root / "source" / "readback.sql"
     check(backup.stat().st_size and digest(backup) == digest(readback), "SQL readback")
     run("d1", "execute", "DB", "--file", str(readback), folder="restored")
+    quarantine_restored_auth(run)
+    print("restored browser sessions, OAuth transactions and admin binding quarantined")
     info = json.loads(
         run(
             "d1",

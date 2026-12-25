@@ -62,6 +62,47 @@ export async function enqueue(db, u, data, task) {
   return visibleJob(job, u);
 }
 const safeIdentity = ({ digest, subject, ...i }) => ({ ...i, canRotate: !!digest && !i.revoked });
+// Fetch only the allowed collections in a single snapshot. Keep large job
+// fragments and other members' private records out of the D1 response.
+async function workspaceRows(db, project, user, inside) {
+  const groups = {
+    version: [],
+    arena: [],
+    job: [],
+    identity: [],
+    draft: [],
+    package: [],
+    task: [],
+    pool: [],
+  };
+  const kinds =
+    user.role === 'admin'
+      ? Object.keys(groups)
+      : inside
+        ? ['version', 'arena', 'job', 'draft', 'package']
+        : ['version', 'arena'];
+  const rows = await db
+    .sql(
+      `SELECT id,scope,kind,rev,created,
+       CASE WHEN kind='job' THEN json_remove(data,'$.leases','$.checks','$.parts','$.attempts') ELSE data END AS data,
+       CASE WHEN kind='job' THEN (SELECT count(*) FROM json_each(records.data,'$.parts')) END AS completed
+     FROM records WHERE scope=? AND kind IN (SELECT value FROM json_each(?))
+       AND (?='admin' OR kind IN ('version','arena') OR
+         (json_extract(data,'$.owner')=? AND (kind!='job' OR json_extract(data,'$.stage')!='final')))
+     ORDER BY kind,created`,
+      project,
+      JSON.stringify(kinds),
+      user.role,
+      user.id ?? null,
+    )
+    .all();
+  for (const row of rows.results) {
+    const item = db.decode(row);
+    if (row.kind === 'job') item.completed = row.completed;
+    groups[row.kind].push(item);
+  }
+  return groups;
+}
 export async function arenaApi(db, u, op, x) {
   const get = (kind) => db.get(kind, one.parse(x).id);
   if (op === 'projects') {
@@ -99,26 +140,16 @@ export async function arenaApi(db, u, op, x) {
     const p = await db.get('project', scope.parse(x).project),
       inside = member(u, p.id);
     ensure(inside || p.public);
-    const list = async (k) => {
-      if (k !== 'job') return db.list(k, p.id);
-      const rows = await db
-        .sql(
-          "SELECT id,scope,kind,rev,created,json_remove(data,'$.leases','$.checks','$.parts','$.attempts') AS data,(SELECT count(*) FROM json_each(records.data,'$.parts')) AS completed FROM records WHERE scope=? AND kind='job' AND (?='admin' OR (json_extract(data,'$.owner')=? AND json_extract(data,'$.stage')!='final')) ORDER BY created",
-          p.id,
-          u.role,
-          u.id,
-        )
-        .all();
-      return rows.results.map((r) => ({ ...db.decode(r), completed: r.completed }));
-    };
-    const [versions, arenas, jobs, people, drafts, packages, tasks, pools] = await Promise.all(
-      ['version', 'arena', 'job', 'identity', 'draft', 'package', 'task', 'pool'].map((k) =>
-        (!inside && !['version', 'arena'].includes(k)) ||
-        (u.role !== 'admin' && ['identity', 'task', 'pool'].includes(k))
-          ? []
-          : list(k),
-      ),
-    );
+    const {
+      version: versions,
+      arena: arenas,
+      job: jobs,
+      identity: people,
+      draft: drafts,
+      package: packages,
+      task: tasks,
+      pool: pools,
+    } = await workspaceRows(db, p.id, u, inside);
     const visible = versions
       .filter((v) => inside || v.public)
       .map(({ hash, requirements, ...v }) => (inside ? { ...v, requirements } : v));

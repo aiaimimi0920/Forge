@@ -52,10 +52,10 @@ export const field = (name, title, value = '', type = 'text') =>
         '</textarea>'
       : '<input name="' + name + '" type="' + type + '" value="' + esc(value) + '" required>') +
   '</label>';
-export async function request(path, data, extra = {}) {
+export async function request(path, data) {
   const res = await fetch(path, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...extra },
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(data),
   });
   if (res.status === 204) return;

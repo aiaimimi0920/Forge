@@ -2,7 +2,7 @@
 
 面向工程问题的竞赛、评测和算法研发工作台。当前是 **0.1.0-dev.1 开发版**，不是 V0.1.0 正式发布。仓库仅包含平台源码、文档、合成测试和原创示范题，私有题库与运行数据独立存放。
 
-[题目与接口](docs/CONTRACT.md) · [研发与部署](docs/OPERATIONS.md) · [Windows 管理员登录](docs/OPERATIONS.md#windows-管理员登录) · [验收记录与缺口](docs/ACCEPTANCE.md)
+[题目与接口](docs/CONTRACT.md) · [研发与部署](docs/OPERATIONS.md) · [NAccount 接入](docs/OPERATIONS.md#naccount-接入) · [验收记录与缺口](docs/ACCEPTANCE.md)
 
 正式站点：[forge.aiaimimi.com](https://forge.aiaimimi.com)。Runner、CLI 和 MCP 显式设置 `FORGE_URL=production` 时使用此 HTTPS 原点，未设置仍指向本机，避免误将测试数据发往生产。平台仍为开发版。
 
@@ -17,7 +17,9 @@ npm run db
 npm run dev
 ```
 
-`tools/init.js` 只在首次初始化时运行，不覆盖已有 `.dev.vars`。已有环境升级前先备份，运行 `npm run db` 应用待处理迁移（含 0002、0003），不重建数据库；旧会话可能需要重新登录。打开 [本机工作台](http://127.0.0.1:8791)，点“登录”，在本机私下填入该文件中 `FORGE_ADMIN_KEY` 等号右侧的值。不要把文件内容贴入聊天或日志。仅监听本机，不把 Wrangler 开发端口暴露到局域网。
+**网页只支持 [NAccount 登录](https://forge.aiaimimi.com/auth/login)**。管理员和项目成员使用同一入口，账号还需获得 Forge 授权。不要向网页、聊天或日志提供任何密钥。
+
+`tools/init.js` 仅首次运行，不覆盖已有 `.dev.vars`。升级前先备份，运行 `npm run db` 应用待处理迁移，不重建数据库。默认 [本机工作台](http://127.0.0.1:8791) 仅提供访客页面与本地 API；未配置 NAccount 时登录禁用。真人开发联调需单独登记 HTTPS 站点和客户端，不复用生产回调，不对局域网开放 Wrangler 端口。
 
 ### 直接体验八题
 
@@ -28,9 +30,11 @@ docker image inspect rust:1.98.0-bookworm --format '{{.Id}}'
 npm run e2e
 ```
 
-刷新工作台，选择最新的“实验场 · …”。测试通过正常接口建私有项目，生成八份题目、审核发布、开赛、提交改进解、隔离实评、核对榜单，并对 F002 另做终测、泛化、归档和导出。测试不向生产写入，也不会常驻 Runner；结束时撤销本次测试授权，项目和成绩留供查看。每次运行都会建新项目。
+测试通过正常接口建私有项目，生成八份题目、审核发布、开赛、提交改进解、隔离实评、核对榜单，并对 F002 另做终测、泛化、归档和导出。测试不向生产写入，也不会常驻 Runner；结束时撤销本次测试授权，保留项目和成绩。每次运行都会建新项目。随后可运行 `node tests/browser.js`，用本机 Chrome、离线签名身份和演示项目的内存副本检查七个工作区。
 
 ### 自己开一场比赛
+
+以下网页操作需要已绑定管理员的 HTTPS 站点。先用 NAccount 登录；节点和程序使用独立的项目 API 密钥。
 
 1. 新建私有项目。在“节点与授权”签发 `runner`。仅对自己控制且能接触私有源码和隐藏测试的主机设置 `trusted: true`。将只显示一次的节点密钥通过私有环境变量 `FORGE_KEY` 传给独立进程，**不要用管理员密钥运行节点**。本机默认地址即可，远程需指定 HTTPS origin `FORGE_URL`。F005 还需管理员批准 `calibrated: true`，在空闲节点上运行 `python -B -m runner --calibrate standard` 并确认结果稳定。
 2. 在节点执行 `python -B -m runner`，按 Ctrl+C 停止；`--once` 最多领取一个用例。没有合适节点时保持排队。测试生成的 F005 已固定到原测试节点；若要重跑需以新校准节点 ID 重新发布并创建竞赛。

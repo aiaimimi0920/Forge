@@ -1,7 +1,7 @@
 import { ZodError } from 'zod';
 import { Fault, ensure, store } from './db.js';
 import { auth, failedCallback, loginFailurePage, resolve } from './auth.js';
-import { bindClient, loginClient } from './naccount.js';
+import { bindClient, configureAdmin, loginClient } from './naccount.js';
 import { arenaApi } from './arena.js';
 import { runner } from './scheduler.js';
 import { research } from './research.js';
@@ -76,6 +76,7 @@ async function route(req, env) {
   if (req.method === 'GET' && path.startsWith('/auth/failed/')) return loginFailurePage(path);
   const db = store(env);
   await throttle(db, req, path.startsWith('/auth/') ? path : path.slice(5));
+  if (path === '/auth/session') return new Response(null, { status: 404 });
   const u = await resolve(req, env, db);
   if (path.startsWith('/auth/')) return auth(req, env, db, u);
   ensure(req.method === 'POST', '仅支持 POST', 405);
@@ -86,13 +87,16 @@ async function route(req, env) {
     return Response.json(await runner(db, u, op, data));
   ensure(u.role !== 'runner');
   if (op === 'naccount') return Response.json(await bindClient(req, env, db, u, data));
+  if (op === 'naccountadmin') return Response.json(await configureAdmin(req, env, db, u, data));
   if (op === 'me')
     return Response.json({
       id: u.id,
       name: u.name,
       role: u.role,
       project: u.scope,
-      naccount: !!(await loginClient(req, env, db)),
+      // Cookie identities were already checked against the active client by resolve().
+      naccount:
+        (u.role !== 'guest' && !req.headers.has('Authorization')) || !!(await loginClient(req, env, db)),
     });
   if (['audit', 'rotate'].includes(op)) return Response.json(await operations(db, u, op, data));
   if (

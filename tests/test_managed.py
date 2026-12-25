@@ -158,11 +158,9 @@ class ManagedTests(unittest.TestCase):
         self.assertTrue(all(op in m.READS for op, status in self.ops))
         self.evaluate.assert_not_called()
 
-    def test_session_is_read_only_and_not_forwarded_on_health(self):
-        with self.assertRaisesRegex(m.Failure, "session"):
-            m.client(ORIGIN, "b" * 64, m.EXECUTE, session=True)
-        with self.assertRaisesRegex(m.Failure, "session"):
-            m.client(ORIGIN, "b" * 64 + ";extra=1", session=True)
+    def test_verification_never_uses_cookies_or_forwards_credentials_on_health(self):
+        with self.assertRaisesRegex(m.Failure, "credential"):
+            m.client(ORIGIN, "b" * 64 + "\r\n")
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             m.parse(BASE + SEED + ["--session"])
         seen = []
@@ -175,12 +173,12 @@ class ManagedTests(unittest.TestCase):
             return response
 
         with patch.object(self, "open", side_effect=respond):
-            call = m.client(ORIGIN, "b" * 64, session=True)
+            call = m.client(ORIGIN, "b" * 64)
             call("health")
             call("me")
             with self.assertRaisesRegex(m.Failure, "operation"):
                 call("project")
-        self.assertEqual(seen, [(None, None), ("forge=" + "b" * 64, None)])
+        self.assertEqual(seen, [(None, None), (None, "Bearer " + "b" * 64)])
 
     def test_only_transient_reads_retry_once(self):
         with patch.object(self, "open", side_effect=TimeoutError("private")) as send:
@@ -198,6 +196,12 @@ class ManagedTests(unittest.TestCase):
         self.assertIn(("me", 401), self.ops)
         self.assertEqual(self.ops.count(("result", 200)), 3)
         self.ops.clear()
+        baseline = BASE + ["--action", "baseline", "--project", receipt["project"]]
+        with patch.object(m, "probe", side_effect=AssertionError("Docker not allowed")):
+            self.assertEqual(self.invoke(baseline), receipt)
+        for extra in (["--proof", receipt["proof"]], ["--image", IMAGE]):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                m.parse(baseline + extra)
         self.sha = "d" * 40
         args = [
             "--origin",

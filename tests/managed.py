@@ -2,8 +2,7 @@
 
 Use --action seed --image sha256:... exactly once, then --action verify --project
 UUID --proof HEX against the new --sha at the same --origin. Supply the dedicated
-admin bearer via private stdin, not arguments or environment. For read-only verify,
---session takes a temporary Forge session instead. Never replay a seed
+admin bearer via private stdin, not arguments or environment. Never replay a seed
 after an ambiguous failure; reconcile the project in the admin workspace first.
 Only a confirmed cancelled official run can use --action retry --project UUID
 --image sha256:...; it reuses the original private arena and preserves history.
@@ -75,20 +74,16 @@ def unique(pairs):
     return data
 
 
-def client(origin, key=None, allowed=READS, *, session=False):
+def client(origin, key=None, allowed=READS):
     check(re.fullmatch(ORIGIN, origin), "origin")
-    if session:
-        check(allowed <= READS and re.fullmatch(HEX, key or ""), "session")
-    elif key is not None:
+    if key is not None:
         check(re.fullmatch(r"[!-~]{32,256}", key), "credential")
     opener = build_opener(ProxyHandler({}), NoRedirect())
 
     def call(op, data=None, *, deny=None, **kwargs):
         check(op in allowed, "operation")
         headers = {"Content-Type": "application/json", "User-Agent": "Forge-Managed/0.1"}
-        if session and op != "health":
-            headers["Cookie"] = "forge=" + key
-        elif key is not None and op != "health":
+        if key is not None and op != "health":
             headers["Authorization"] = "Bearer " + key
         path = "/health" if op == "health" else "/api/" + op
         body = (
@@ -269,7 +264,7 @@ def run(args):
     guest = client(args.origin)
     health(guest, args.sha)
     write = args.action in ("seed", "retry")
-    if args.action != "verify":
+    if args.action not in ("verify", "baseline"):
         endpoint = probe("context", "inspect", "--format", "{{.Endpoints.docker.Host}}")
         check(
             re.fullmatch(r"npipe:////\./pipe/[\w.-]+|unix:///(?!/)[\w./-]+", endpoint)
@@ -284,7 +279,6 @@ def run(args):
         args.origin,
         key,
         allowed | SETUP if args.action == "seed" else allowed,
-        session=args.session,
     )
     actor = admin("me")
     check(actor["role"] == actor["id"] == "admin", "admin")
@@ -315,7 +309,8 @@ def run(args):
     proof = snapshot(admin, guest, args.origin, project)
     health(guest, args.sha)
     check(admin("me")["role"] == "admin", "admin")
-    check(write or proof == args.proof, "proof mismatch")
+    if args.action == "verify":
+        check(proof == args.proof, "proof mismatch")
     print(json.dumps(dict(project=project, proof=proof)))
 
 
@@ -323,19 +318,23 @@ def parse(argv=None):
     p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     p.add_argument("--origin", required=True)
     p.add_argument("--sha", required=True)
-    p.add_argument("--action", required=True, choices=("preflight", "seed", "retry", "verify"))
+    p.add_argument(
+        "--action", required=True, choices=("preflight", "seed", "retry", "baseline", "verify")
+    )
     p.add_argument("--project")
     p.add_argument("--proof")
     p.add_argument("--image")
-    p.add_argument(
-        "--session", action="store_true", help="read-only verify with a session on stdin"
-    )
     args = p.parse_args(argv)
-    if args.session and args.action != "verify":
-        p.error("--session requires verify")
     if not re.fullmatch(ORIGIN, args.origin) or not re.fullmatch(r"[a-f0-9]{40}", args.sha):
         p.error("expected managed origin and full commit SHA")
-    if args.action != "verify":
+    if args.action == "baseline":
+        if (
+            args.image is not None
+            or args.proof is not None
+            or not re.fullmatch(ID, args.project or "")
+        ):
+            p.error("baseline requires only --project UUID in addition to origin and SHA")
+    elif args.action != "verify":
         if args.proof is not None or not re.fullmatch("sha256:" + HEX, args.image or ""):
             p.error(
                 "preflight, seed and retry require --image sha256:<64 lowercase hex> and no proof"

@@ -103,8 +103,13 @@ async function render() {
   const heading =
     '<div><div class="kicker">FORGE / ' + page.toUpperCase() + '</div><h1>' + title + '</h1></div>';
   if (!w) {
-    body = empty(admin ? '新建项目后即可发布题目、组织竞赛。' : '暂无可见项目，请登录或联系管理员授权。');
-    primary = admin ? action('project', '新建项目') : btn('login', '登录 Forge', '', 'primary');
+    if (admin) {
+      body = empty('新建项目后即可发布题目、组织竞赛。');
+      primary = action('project', '新建项目');
+    } else if (user.naccount) {
+      body = empty('使用 NAccount 登录后即可查看已获授权的项目。');
+      primary = btn('login', '使用 NAccount 登录', '', 'primary');
+    } else body = empty('本站尚未配置 NAccount 登录，请联系管理员。');
   } else if (page === 'home') {
     primary = author
       ? action('draft', '新建题目')
@@ -258,12 +263,17 @@ async function render() {
       ]),
     );
   else {
-    primary = '<div class="actions">' + btn('audit', '审计记录') + action('access', '签发授权') + '</div>';
+    primary =
+      '<div class="actions">' +
+      btn('audit', '审计记录') +
+      btn('access', '签发 API 密钥') +
+      action('grant', '授权 NAccount 用户') +
+      '</div>';
     body = table(
       ['名称', '角色', '身份 ID', '位置', '最近领取检查', '操作'],
       w.people.map((n) => [
         esc(n.name),
-        n.role,
+        n.role + (n.revoked ? '' : n.canRotate ? ' · API' : ' · NAccount'),
         esc(n.id),
         n.role === 'runner' ? n.location : '—',
         n.revoked ? '已撤销' : n.seen ? esc(new Date(n.seen).toLocaleString()) : '—',
@@ -357,7 +367,9 @@ async function refresh(selected = project()) {
   participant = author || (user.project === next && ['agent', 'member'].includes(user.role));
   $('#user').textContent = user.name || '访客';
   $('#create').hidden = !admin;
-  $('#auth').textContent = user.name ? '退出' : '登录';
+  $('#auth').disabled = user.role === 'guest' && !user.naccount;
+  $('#auth').textContent =
+    user.role !== 'guest' ? '退出' : user.naccount ? 'NAccount 登录' : 'NAccount 未配置';
   projects = nextProjects;
   $('#project').innerHTML = opts(list(projects, (p) => p.name));
   $('#project').value = next;
@@ -376,11 +388,15 @@ async function safe(fn) {
 }
 import { commands } from './forms.js';
 function execute(name, id) {
+  if (name === 'login') {
+    if (user.role === 'guest' && user.naccount) location.assign('/auth/login');
+    return;
+  }
   if (name === 'nav') {
     page = id;
     return render();
   }
-  return commands(name, id, { w, project: project(), refresh, arena, naccount: user.naccount });
+  return commands(name, id, { w, project: project(), refresh, arena });
 }
 $('body').addEventListener('click', (e) => {
   const b = e.target.closest('[data-action]');
@@ -392,12 +408,29 @@ $('#project').onchange = () => {
 };
 $('#create').onclick = () => execute('project');
 $('#reload').onclick = () => safe(() => refresh());
+const sessions = typeof BroadcastChannel === 'function' ? new BroadcastChannel('forge-session') : null;
+function leaveWorkspace() {
+  ++loading;
+  ++view;
+  clearProjectLink();
+  $('dialog').close();
+  $('#fields').replaceChildren();
+  document.body.hidden = true;
+  location.replace('/');
+}
+if (sessions)
+  sessions.onmessage = ({ data }) => {
+    if (data === 'logout') leaveWorkspace();
+  };
+window.addEventListener('pageshow', (event) => {
+  if (event.persisted) leaveWorkspace();
+});
 $('#auth').onclick = () =>
   safe(async () => {
-    if (!user.name) return execute('login');
+    if (user.role === 'guest') return execute('login');
     await request('/auth/logout', {});
-    clearProjectLink();
-    location.reload();
+    sessions?.postMessage('logout');
+    leaveWorkspace();
   });
 const theme = (light) => {
   document.documentElement.classList.toggle('light', light);

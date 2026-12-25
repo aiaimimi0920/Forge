@@ -6,20 +6,24 @@
 
 - challenge 默认永久；contest 和 season 要求结束时间。时间是 Unix 毫秒。仅 season 允许 `rounds:2–52`，需提供正数 start 和 end。一次写入连续等长场次，服务端按左闭右开区间自动轮换；冻结只影响当前场次的新提交。前一季任务可继续完成。同系列同版本已结束场次的成功正式提交可以作为后续场次的父版本；跨作者派生要求两场都是 collab，管理员除外。`lineage` 最多返回 100 个可读节点，不可见父边会被过滤。
 - private 仅作者和管理员可读源码；open 对项目成员开放正式提交；delayed 到指定时间后开放；collab 额外允许跨参赛者父引用。开发评测不参与开放。终测只向管理员展示详细结果。
-- 密钥会话上限 8 小时。NAccount 需登记公共客户端、完整 HTTPS 回调 `<FORGE_ORIGIN>/auth/callback`，配置 `NACCOUNT_CLIENT_ID` 并授权精确 subject。每项目每 subject 至多一条有效映射，登录选最早的有效授权。通过项目选择器切换时，同源 `POST /auth/switch/<身份UUID>` 更换会话，不延长原到期时间。不按邮箱认领。未配置时用独立密钥登录。不要把个人 API Key 放入 Worker、前端或 Runner。
+- 网页唯一登录入口为 `/auth/login`，直接进入 NAccount。未配置时禁用登录，不提供备用入口。交互会话最长 8 小时。每项目每 subject 至多一条有效映射，普通用户登录选最早的有效授权。通过项目选择器切换时，同源 `POST /auth/switch/<身份UUID>` 更换会话，不延长原到期时间。不按邮箱认领。不要把个人 API Key 放入 Worker、前端或 Runner。
 - 在“节点与授权”轮换项目密钥，或用 `rotate {id,rev}` 写到新的私有文件。旧 Bearer 和关联会话失效，尽量在无在途任务时操作。仅管理员可查 `audit {project,before?,limit?}`；按 seq 倒序，next 用作下次 before。仅记录已提交的业务变更（领取和续租除外），不保存请求内容和密钥，不是完整登录审计。按 IP 摘要及分钟窗口对认证、重写入和其余请求基础限流；生产还需入口防护。
 
 ### NAccount 接入
 
-本站唯一生产回调为 `https://forge.aiaimimi.com/auth/callback`，不登记 workers.dev 或预升级地址。先确认正式域名绑定及 HTTPS、受管版本和数据保全，再写入客户端 ID。NAccount 的管理身份不等于 Forge 管理员。
+正式站已登记并绑定独立应用 **Forge · 算法熔炉**，唯一生产回调为 `https://forge.aiaimimi.com/auth/callback`。同实例升级沿用原绑定，不重复注册，不登记 workers.dev 或预升级地址。NAccount 的管理身份不等于 Forge 管理员。
 
-先确定唯一的 HTTPS 站点。在 NAccount 登记 Forge 独立公共客户端（spa），权限为 `openid profile`，授权码模式、PKCE S256、无客户端密钥，唯一回调为完整的 `<FORGE_ORIGIN>/auth/callback`。Forge 固定验证发行方、端点、签名、受众、令牌时效和用户信息主体。登录交易一次性消费，并绑定发起时的浏览器、客户端及回调；旧格式未完成的交易需重新登录。API 密钥方式签出的会话最多到令牌过期或签发后 300 秒，取较早者。退出只结束本站会话。
+新站点须单独登记 NAccount 公共客户端（spa），权限为 `openid profile`，授权码模式、PKCE S256、无客户端密钥，唯一回调为完整的 `<FORGE_ORIGIN>/auth/callback`。Forge 固定验证发行方、端点、签名、受众、令牌时效和用户信息主体。登录交易一次性消费，并绑定发起时的浏览器、客户端及回调。NAccount 标记为 `api_key` 的声明只能匹配项目授权，最长到令牌过期或签发后 300 秒，取较早者，不能取得管理员权限。
 
-首装可直接指定 `server.naccountClientId`。若登记时要先有实际域名，可留空，部署后由管理员用 Forge 管理密钥调用 `node tools/forge.js naccount <输入文件>`。文件仅含 `{"clientId":"公共客户端ID","callback":"https://实际站点/auth/callback"}`。先核对登记结果；该接口仅允许已配置 HTTPS 原点上的管理员 Bearer 写入一次，拒绝会话、不同回调、重复绑定、附加字段和覆盖部署值。写入 D1 后刷新登录框。绑定不会自动授权任何用户；按项目用 `access` 为准确主体授予所需角色。未配置时登录框只显示密钥登录。
+首装可直接指定 `server.naccountClientId`。若登记时要先有实际域名，可留空，部署后由管理员用 Forge 管理密钥调用 `node tools/forge.js naccount <输入文件>`。文件仅含 `{"clientId":"公共客户端ID","callback":"https://实际站点/auth/callback"}`。先核对登记结果；该接口仅允许已配置 HTTPS 原点上的管理员 Bearer 写入一次，拒绝会话、不同回调、重复绑定、附加字段和覆盖部署值。
+
+**升级到单一登录入口时**，先确认可用的受保护管理凭据、应用及待批准的管理员 `sub`。新版本不再接受旧 Cookie，`/auth/session` 返回 404。更新后按下文从管理端绑定管理员，再重新登录验证。应用绑定、首位登录者或现有项目授权都不会自动获得管理权限。程序 Bearer 只用于 API，不能兑换浏览器会话。
+
+**项目成员**：管理员在“节点与授权 → 授权 NAccount 用户”输入核实过的 `sub` 和项目内显示名称，默认只读，也可选参赛成员或出题者。对应 API 为 `access`，带 `subject` 时不签发密钥。撤权后原项目会话不可用。管理员绑定与项目授权独立，完全撤权时两处都需检查。
 
 匿名复验：绑定前执行 `node tests/managed-oidc.js <部署SHA> --unbound`，绑定后将 `--unbound` 换成已登记的公开客户端 ID。仅请求正式站，核对部署、登录开关、回调和 PKCE，模拟取消并检查一次性事务；不跟随授权跳转、不携带账户凭据，不能代替真人登录和项目权限验收。
 
-真人复验：从本站发起登录。真实回调进入 `/auth/failed/access` 时，核对已验证的 NAccount `sub` 和有效项目授权，不要按邮箱认领或重绑客户端。在独立私有空项目临时授予 `viewer`，重新登录后检查项目列表、管理入口和刷新，退出后确认访客态。再登录一次，由管理员撤销测试授权，刷新原标签并再次尝试登录；应恢复访客且新登录无权进入。管理员复核撤权记录，不记录授权码、Cookie 或个人标识。退出仅关闭 Forge 会话，其他标签在刷新时更新身份和项目链接。
+真人复验：从本站发起登录。回调进入 `/auth/failed/access` 时，核对已验证的 NAccount `sub` 和有效授权，不按邮箱认领或重绑客户端。在独立私有空项目临时授予 `viewer`，重新登录后检查项目列表、管理入口和刷新，退出后确认访客态。再登录一次，由管理员撤销测试授权，刷新原标签并再次尝试登录；应恢复访客且新登录无权进入。管理员复核撤权记录，不记录授权码、Cookie 或个人标识。退出只结束 Forge 会话，并通知支持 BroadcastChannel 的同源标签清除内容和项目链接。
 
 保留 Worker 配置的 `fetch_redirect_error` 和 `global_fetch_strictly_public`：前者支持 OIDC 请求拒绝重定向，后者让同 Zone 的身份服务经公网入口解析。`node --test tests/oidc-worker.test.js` 使用本机 workerd 和离线身份端点；Node.js 单独通过不能证明 Worker 的兼容开关正确。
 
@@ -86,15 +90,17 @@
 
 `preview` 仅支持 `test-<12位小写十六进制>` 隔离环境。用项目、版本、竞赛的脱敏目录投影在独立 D1 重建旧结构并迁移，在独立 R2 留校验副本。没有生产密钥、源码、用例、身份和业务任务，不启用定时写入，仅开放健康检查。`destroy-preview` 只清理已核对批准清单、资源绑定、任务标记及摘要的副本；异常停止人工核对。它是结构兼容性检查，不是生产克隆或灾备。不要以 dry-run 作为上线依据。
 
-### Windows 管理员登录
+### Windows 登录与管理员配置
 
-仅在受信任的 Windows 账户、已审核的本地仓库与依赖上运行。需要 PowerShell 7.4 或更高版本、本项目 Node 依赖和本机 Chrome。先由部署管理员安全配置 `%LOCALAPPDATA%\Forge\production-admin.dpapi`（当前用户用 `ConvertFrom-SecureString` 生成的 DPAPI 密文，UTF-8 无 BOM，不带换行）。不要把管理密钥放在命令行、仓库或环境变量中。
+在可信仓库用 PowerShell 7.4+ 和 Node.js 运行 `pwsh -NoProfile -File ./tools/open-managed.ps1`：匿名核对站点、客户端、回调、PKCE、NAccount 授权页应用名、取消及重复回调，再用系统浏览器打开正式站登录。加 `-Check` 仅执行匿名检查，加 `-Revision <完整提交SHA>` 限定版本。这两个登录模式不读取管理凭据，不能证明真人授权。使用后主动退出 Forge。
+
+以下操作仅限获批的部署管理员。先安全配置 `%LOCALAPPDATA%\Forge\production-admin.dpapi`（当前用户用 `ConvertFrom-SecureString` 生成的 DPAPI 密文，UTF-8 无 BOM，不带换行）。不要把管理密钥放在命令行、仓库或环境变量中。
 
 首次配置或正式域名迁移后，对照 SpringBok 回执独立核准专用实例地址，再在仓库根目录执行 `pwsh -NoProfile -File ./tools/open-managed.ps1 -PinOrigin https://forge.aiaimimi.com`。这一步不联网，不覆盖已有绑定；`production-domain.dpapi` 绑定当前用户、原点和密钥密文。旧的 `production-site.dpapi` 不再读取，也不自动回退。更换站点或密钥时需要管理员重新核实并安全更新本机配置。
 
-- `pwsh -NoProfile -File ./tools/open-managed.ps1`：核实部署状态并打开独立的 Chrome 管理窗口。只有临时会话经私有标准输入传给子进程，浏览器不接触管理密钥。使用后点退出并关窗；正常关闭时启动器会向服务器注销会话。若进程异常中断且注销未确认，会话最长有效 8 小时。
-- 加 `-Check` 可无头验证管理员身份、四个工作区入口及退出。加 `-Revision <完整提交SHA>` 可限定部署版本。
-- 已有下文的项目基线时，使用 `-Project <原ID> -Proof <原摘要> -Revision <新SHA>` 只读核对业务内容。该模式需 Python，使用 `tests.managed --session`，不允许创建项目、评测或重试提交。
+- `pwsh -NoProfile -File ./tools/open-managed.ps1 -Revision <完整提交SHA> -AdminConfig <本机私有JSON文件>` 调用 `naccountadmin`。先传 `{}` 查询 `rev`、`bound`、`active`；未绑定时传 `{"rev":0,"subject":"已核实的精确sub"}`，用实际返回的修订号替换示例值。只保存管理员主体摘要，绑定当前客户端。网页会话不能调用此接口。
+- 传 `{"rev":1,"subject":null}` 撤销（同样替换为当前修订号），旧管理员会话随即失效。换人先撤销，再用新修订号绑定。遇到冲突或结果不明先查状态，不盲目重试。管理员须重新走 NAccount 交互登录，不提升已有会话。
+- 更新前可用 `-Baseline -Project <原ID> -Revision <旧SHA>` 只读生成既有 F002 项目的基线，保存输出中的 `proof`。更新后用 `-Project <原ID> -Proof <原摘要> -Revision <新SHA>` 核对业务内容。仅将管理凭据经私有标准输入传入 Python `tests.managed`，不启动浏览器，不创建项目、评测或重试提交。不得用升级后生成的摘要替代升级前的基线。
 
 ### 同实例升级验收
 

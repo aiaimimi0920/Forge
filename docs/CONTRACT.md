@@ -52,6 +52,7 @@ Runner 需在 claim 声明 `segmented:true`。`checkpoint` 以租约、步骤和
 |---|---|
 | me / projects / workspace | 前两者空对象；me 的 naccount 表示当前站点可发起登录；工作区用 project |
 | naccount | 管理员 Bearer 一次性绑定公共客户端：clientId、callback，见运行手册 |
+| naccountadmin | 仅限本站 HTTPS 管理员 Bearer。`{}` 查询 rev、bound、active；提交 rev 和精确 subject 绑定唯一站点管理员，subject 为 null 撤销。浏览器会话不可调用 |
 | project / access / revoke | name、language、public；project、name、role 和能力；撤销用 id |
 | draft / edit / publish | project、problem；编辑读取用 id；保存已有草稿带 id 和 rev；审核用 id 和 rev |
 | arena / freeze / board | version、title、mode、sharing、start、end、limit、rounds；冻结和排名用场次 id |

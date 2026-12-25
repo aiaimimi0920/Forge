@@ -9,7 +9,7 @@ const [op, arg, dest] = process.argv.slice(2);
 async function main() {
   if (!op || op === 'help') {
     console.log(
-      'forge <操作> [输入.json | -] [输出路径]  ·  validate / shard / draft / publish / project / projects / workspace / arena / problem / submit / job / lineage / source / cancel / board / research / tick / final / archive / export / access / naccount',
+      'forge <操作> [输入.json | -] [输出路径]  ·  validate / shard / draft / publish / project / projects / workspace / arena / problem / submit / job / lineage / source / cancel / board / research / tick / final / archive / export / access / naccount / naccountadmin',
     );
     return;
   }

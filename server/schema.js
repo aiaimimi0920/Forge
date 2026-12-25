@@ -1,5 +1,10 @@
 import { z } from 'zod';
 export const key = z.string().uuid(),
+  subject = z
+    .string()
+    .min(1)
+    .max(255)
+    .regex(/^[^\s\p{Cc}]+$/u),
   label = z.string().trim().min(1).max(120),
   lang = z.enum(['python', 'cpp', 'rust']);
 export const ident = z
@@ -154,7 +159,7 @@ export const identity = z
     project: key,
     name: label,
     role: z.enum(['runner', 'agent', 'author', 'member', 'viewer', 'director']),
-    subject: label.optional(),
+    subject: subject.optional(),
     location: z.enum(['local', 'cloud']).default('local'),
     trusted: z.boolean().default(false),
     calibrated: z.boolean().default(false),

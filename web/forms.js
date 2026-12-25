@@ -1,4 +1,4 @@
-import { $, api, request, modal, field, show, esc, short, download, diff, json } from './ui.js';
+import { $, api, modal, field, show, esc, short, download, diff, json } from './ui.js';
 import { partition } from './draft.js';
 const sample = {
   code: 'SUM',
@@ -16,24 +16,13 @@ const sample = {
   ],
 };
 const picker = (key, label, items) => field(key, label, null, items);
-export async function commands(name, id, { w, project, refresh, arena, naccount }) {
+export async function commands(name, id, { w, project, refresh, arena }) {
   const mutate = async (op, data) => {
     const r = await api(op, data);
     await refresh(op === 'project' ? r.id : project);
     return r;
   };
   const form = (title, html, fn, submit) => modal(title, html, fn, submit);
-  if (name === 'login')
-    return form(
-      '登录 Forge',
-      field('token', '管理员或项目访问密钥', '', 'password') +
-        (naccount ? '<a href="/auth/login">使用 NAccount 登录 →</a>' : ''),
-      async (data) => {
-        await request('/auth/session', {}, { Authorization: 'Bearer ' + data.token });
-        location.reload();
-      },
-      '登录',
-    );
   if (name === 'project')
     return form(
       '新建项目',
@@ -150,7 +139,7 @@ export async function commands(name, id, { w, project, refresh, arena, naccount 
     const person = w.people.find((n) => n.id === id);
     return form(
       '轮换项目密钥',
-      '<p>' + esc(person.name) + ' 的旧密钥及登录会话将立即失效。请同步更新执行节点。</p>',
+      '<p>' + esc(person.name) + ' 的旧密钥将立即失效。请同步更新调用方。</p>',
       async () => {
         const result = await api(name, { id, rev: person.rev });
         show('新密钥 · 仅显示一次', result);
@@ -245,9 +234,23 @@ export async function commands(name, id, { w, project, refresh, arena, naccount 
       '登记计算池',
     );
   }
+  if (name === 'grant')
+    return form(
+      '授权 NAccount 用户',
+      field('name', '项目内显示名称') +
+        field('subject', '已核实的 NAccount sub') +
+        picker('role', '项目角色', [
+          ['viewer', '只读'],
+          ['member', '参赛成员'],
+          ['author', '出题者'],
+        ]) +
+        '<small>仅授权当前项目。请核对账号的唯一标识，不要使用邮箱或昵称。</small>',
+      (data) => mutate('access', { ...data, project }),
+      '确认授权',
+    );
   if (name === 'access')
     return form(
-      '签发项目授权',
+      '签发项目 API 密钥',
       field(
         'config',
         '身份与能力 · JSON',
@@ -263,9 +266,11 @@ export async function commands(name, id, { w, project, refresh, arena, naccount 
         },
         'json',
       ) +
-        '<small>角色：runner、agent、director、member、author、viewer。绑定 NAccount 时填写 subject。只有 trusted 为 true 的节点才能领取任务，并将接触源码和隐藏测试。</small>',
+        '<small>仅供程序调用，不能登录网页。只有 trusted 为 true 的节点才能领取任务，并将接触源码和隐藏测试。</small>',
       async (d) => {
-        const r = await mutate(name, { ...JSON.parse(d.config), project });
+        const config = JSON.parse(d.config);
+        if (config?.subject !== undefined) throw Error('请改用“授权 NAccount 用户”');
+        const r = await mutate(name, { ...config, project });
         show('已签发 · 密钥仅显示一次', { id: r.id, token: r.token });
       },
       '确认签发',

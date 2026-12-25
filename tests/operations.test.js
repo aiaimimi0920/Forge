@@ -39,6 +39,7 @@ const session = (path, cookie, headers = {}) =>
   });
 test('OIDC subject switches once, denies foreign and revoked grants and cross-origin requests', async (t) => {
   const { sqlite, env, db } = setup(t);
+  Object.assign(env, { FORGE_ORIGIN: origin, NACCOUNT_CLIENT_ID: 'fixture' });
   const grant = (scope, subject) => db.create('identity', scope, { subject, role: 'member' });
   const a = grant('alpha', 's'),
     b = grant('beta', 's'),
@@ -47,7 +48,9 @@ test('OIDC subject switches once, denies foreign and revoked grants and cross-or
   await assert.rejects(db.save(grant('alpha', 's')), { status: 409 });
   assert.equal((await memberships(db, 's')).length, 2);
   const expires = Date.now() + 600000;
-  sqlite.prepare('INSERT INTO sessions VALUES(?,?,?)').run(await digest('initial'), a.id, expires);
+  sqlite
+    .prepare('INSERT INTO sessions VALUES(?,?,?)')
+    .run(await digest('initial'), a.id + ':oidc:fixture', expires);
   const change = (id, headers) => auth(session('/auth/switch/' + id, 'initial', headers), env, db, a);
   await assert.rejects(change(c.id), { status: 403 });
   await assert.rejects(change(b.id, { Origin: 'https://different.invalid' }), { status: 403 });
@@ -69,8 +72,10 @@ test('rotation invalidates bearer and sessions, logs only committed operations',
     project = crypto.randomUUID();
   const row = db.create('identity', project, { role: 'member', digest: await digest(prior) });
   await db.save(row);
-  const request = (token) => session('/auth/session', '', { Authorization: 'Bearer ' + token });
-  await auth(request(prior), env, db, row);
+  const request = (token) => session('/api/me', '', { Authorization: 'Bearer ' + token });
+  sqlite
+    .prepare('INSERT INTO sessions VALUES(?,?,?)')
+    .run(await digest('old'), row.id + ':' + row.digest, Date.now() + 300000);
   db.audit(u, 'rotate');
   const args = { id: row.id, rev: 1 };
   const { token } = await operations(db, u, 'rotate', args);
@@ -82,6 +87,35 @@ test('rotation invalidates bearer and sessions, logs only committed operations',
   assert.equal(audit.events.length, 1);
   assert(!JSON.stringify(audit).includes(token));
   await assert.rejects(operations(db, row, 'audit', { project }), { status: 403 });
+});
+test('legacy admin and project key sessions cannot sign in; API credentials still work', async (t) => {
+  const { sqlite, env, db } = setup(t);
+  Object.assign(env, { FORGE_ORIGIN: origin, NACCOUNT_CLIENT_ID: 'fixture' });
+  env.FORGE_ADMIN_KEY = crypto.randomUUID();
+  const key = crypto.randomUUID();
+  const row = db.create('identity', crypto.randomUUID(), { role: 'member', digest: await digest(key) });
+  await db.save(row);
+  for (const value of [env.FORGE_ADMIN_KEY, key]) {
+    const headers = { Authorization: 'Bearer ' + value };
+    const response = await worker.fetch(session('/auth/session', '', headers), env);
+    assert.equal(response.status, 404);
+    assert.equal(response.headers.has('set-cookie'), false);
+    assert.notEqual((await resolve(session('/api/me', '', headers), env, db)).role, 'guest');
+  }
+  assert.equal(sqlite.prepare('SELECT count(*) AS n FROM sessions').get().n, 0);
+  for (const legacy of [
+    'admin',
+    'admin:' + (await digest(env.FORGE_ADMIN_KEY)),
+    row.id,
+    row.id + ':' + row.digest,
+    row.id + ':oidc:fixture',
+  ]) {
+    const cookie = crypto.randomUUID();
+    sqlite
+      .prepare('INSERT INTO sessions VALUES(?,?,?)')
+      .run(await digest(cookie), legacy, Date.now() + 300000);
+    assert.equal((await resolve(session('/api/me', cookie), env, db)).role, 'guest');
+  }
 });
 test('auth quotas reject excess requests and do not persist credentials', async (t) => {
   const { db, sqlite } = setup(t);

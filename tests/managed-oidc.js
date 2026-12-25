@@ -1,12 +1,12 @@
-// Anonymous production check. Never follow an OAuth redirect, log a URL with
-// transaction state, or present an authorization code to the identity service.
+// Anonymous production check. Never automatically follow redirects, log a URL
+// with state or present an authorization code to the identity service.
 import { pathToFileURL } from 'node:url';
 
 const origin = 'https://forge.aiaimimi.com';
 const endpoint = 'https://auth.aiaimimi.com/oauth2/v1/authorize';
 const flags = '; Path=/; HttpOnly; SameSite=Lax; Secure; Max-Age=';
 
-export async function checkLogin(sha, client, request = fetch) {
+export async function checkLogin(sha, client, request = fetch, inspectApp) {
   let stage = 'arguments';
   function check(ok) {
     if (!ok) throw Error(stage);
@@ -54,6 +54,7 @@ export async function checkLogin(sha, client, request = fetch) {
   const cookies = start.headers.getSetCookie();
   const tx = cookies[0]?.split(';')[0];
   check(cookies.length === 1 && /^tx=[a-f0-9]{64}$/.test(tx) && cookies[0] === tx + flags + '300');
+  if (inspectApp) await inspectApp(url);
   const path = '/auth/callback?error=access_denied&state=' + state;
   for (const reason of ['denied', 'transaction']) {
     stage = reason;

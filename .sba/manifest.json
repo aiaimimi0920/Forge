@@ -2,7 +2,7 @@
   "schemaVersion": 3,
   "id": "forge-arena",
   "name": "Forge · 算法熔炉",
-  "version": "0.0.15",
+  "version": "0.0.16",
   "entrypoint": "entry.mjs",
   "runtime": {
     "runner": "ubuntu-24.04",
