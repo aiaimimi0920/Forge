@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { fleet } from './fleet.js';
 import { ensure, id } from './db.js';
 import { admin } from './arena.js';
 import { compatible, matchingProfile } from './scheduler.js';
@@ -195,7 +196,7 @@ export async function cloud(db, u, op, x) {
     return { phase: vm.phase };
   }
   const now = Date.now(),
-    nodes = await db.list('identity', p.scope),
+    nodes = await fleet(db, p.scope, now),
     jobs = (
       await db
         .sql(
@@ -218,7 +219,7 @@ export async function cloud(db, u, op, x) {
   const busy = (node) =>
     jobs.some((j) => Object.values(j.leases).some((l) => l.runner === node && l.until > now));
   for (const n of nodes) {
-    if (n.location !== 'local' || !n.seen || now - n.seen > 30000 || busy(n)) continue;
+    if (n.location !== 'local' || n.status !== 'idle') continue;
     const i = demand.findIndex(
       (j) =>
         j.requirements.policy !== 'preferCloud' &&

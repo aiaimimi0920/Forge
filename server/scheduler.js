@@ -3,6 +3,7 @@ import { summarize } from './score.js';
 import { report, key, label, ident } from './schema.js';
 import { z } from 'zod';
 import { materialize } from './datasets.js';
+import { fleet, scopes } from './fleet.js';
 export function casesFor(p, stage) {
   return p.cases.filter((c) =>
     ({ dev: ['sample', 'dev'], official: ['official'], final: ['final', 'general'] })[stage].includes(c.tier),
@@ -41,7 +42,8 @@ export function compatible(job, node) {
   return (
     !node.revoked &&
     node.role === 'runner' &&
-    node.scope === job.scope &&
+    !node.paused &&
+    scopes(node).includes(job.scope) &&
     node.languages.includes(job.language) &&
     node.types.includes(r.type) &&
     node.profiles.includes(r.profile) &&
@@ -134,16 +136,17 @@ async function execute(db, u, op, input) {
     return { ...record, stable: validCalibration(record) };
   }
   if (op === 'claim') {
-    const hello = claim.parse(input),
-      jobs = (
-        await db
-          .sql(
-            "SELECT * FROM records WHERE scope=? AND kind='job' AND json_extract(data,'$.state') IN ('queued','running') ORDER BY created",
-            u.scope,
-          )
-          .all()
-      ).results.map(db.decode);
-    const nodes = await db.list('identity', u.scope);
+    const hello = claim.parse(input);
+    if (u.paused || !u.trusted) return null;
+    const jobs = (
+      await db
+        .sql(
+          "SELECT * FROM records WHERE scope IN (SELECT value FROM json_each(?)) AND kind='job' AND json_extract(data,'$.state') IN ('queued','running') ORDER BY created,id",
+          JSON.stringify(scopes(u)),
+        )
+        .all()
+    ).results.map(db.decode);
+    const rosters = new Map();
     const here = { ...u, seen: now, environment: hello.environment, inventory: hello };
     const busy = (n) =>
       jobs.some((j) => Object.values(j.leases).some((l) => l.until > now && l.runner === n.id));
@@ -151,19 +154,23 @@ async function execute(db, u, op, input) {
     for (const j of jobs) {
       if (!compatible(j, u) || !matchingProfile(j.requirements, hello)) continue;
       const preferred = { preferCloud: 'cloud', preferLocal: 'local' }[j.requirements.policy];
+      if (preferred && preferred !== u.location && now - j.created < 30000 && !rosters.has(j.scope))
+        rosters.set(j.scope, await fleet(db, j.scope, now));
       if (
         preferred &&
         preferred !== u.location &&
         now - j.created < 30000 &&
-        nodes.some(
-          (n) =>
-            compatible(j, n) &&
-            n.inventory &&
-            matchingProfile(j.requirements, n.inventory) &&
-            n.location === preferred &&
-            n.seen > now - 30000 &&
-            !busy(n),
-        )
+        rosters
+          .get(j.scope)
+          .some(
+            (n) =>
+              compatible(j, n) &&
+              n.inventory &&
+              matchingProfile(j.requirements, n.inventory) &&
+              n.location === preferred &&
+              n.seen > now - 30000 &&
+              !n.busy,
+          )
       )
         continue;
       const index = Array.from({ length: j.total }, (_, i) => i).find((i) => !j.parts[i] && !live(j, i, now));
@@ -213,7 +220,7 @@ async function execute(db, u, op, input) {
     lease = j.leases[a.index];
   ensure(
     active(j) &&
-      j.scope === u.scope &&
+      scopes(u).includes(j.scope) &&
       lease?.runner === u.id &&
       lease.token === a.token &&
       lease.until > now,

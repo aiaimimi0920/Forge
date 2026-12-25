@@ -38,6 +38,16 @@ export async function prepareBrowser(t, context) {
   const event = sqlite.prepare('INSERT INTO audit(at,actor,operation,target,scope) VALUES(?,?,?,?,?)');
   for (const r of audit) event.run(r.at, r.actor, r.operation, r.target, r.scope);
   await db.save(db.create('project', 'root', { name: 'Other', public: false, language: 'python' }));
+  await db.save(
+    db.create('identity', rows.find((r) => r.kind === 'project').id, {
+      name: 'Fixture runner',
+      role: 'runner',
+      location: 'local',
+      trusted: true,
+      languages: ['python'],
+      memoryMB: 512,
+    }),
+  );
   env.FORGE_ADMIN_KEY = crypto.randomUUID();
   const provision = await worker.fetch(
     new Request(origin + '/api/naccountadmin', {

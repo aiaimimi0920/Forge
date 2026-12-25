@@ -10,6 +10,8 @@ from importlib.resources import files
 GUEST = files(__package__).joinpath("guest.py").read_text(encoding="utf-8")
 DEFAULT = "rust:1.98.0-bookworm"
 cancelled = ContextVar("cancelled", default=None)
+# Optional operator-selected transport. Never derive this from a job or its image.
+docker_command = ContextVar("docker_command", default=lambda argv: argv)
 
 
 def docker_env():
@@ -60,42 +62,45 @@ class Sandbox:
         self.deadline = time.monotonic() + seconds + 8
         self.lines = queue.Queue(maxsize=4)
         self.docker_env = docker_env()
+        self.command = docker_command.get()
         self.proc = subprocess.Popen(
-            [
-                "docker",
-                "run",
-                "--name",
-                self.name,
-                "--rm",
-                "-i",
-                "--pull=never",
-                "--network=none",
-                "--read-only",
-                "--pids-limit=48",
-                "--cpus=1",
-                "--memory=" + str(memory) + "m",
-                "--memory-swap=" + str(memory) + "m",
-                "--ulimit",
-                "nofile=128:128",
-                "--security-opt=no-new-privileges",
-                "--cap-drop=ALL",
-                "--cap-add=SETUID",
-                "--cap-add=SETGID",
-                "--tmpfs",
-                "/tmp:exec,nosuid,nodev,size=128m,mode=1777",
-                "--log-driver=none",
-                "--env",
-                "HOME=/tmp",
-                "--env",
-                "PYTHONHASHSEED=0",
-                "--entrypoint",
-                "python3",
-                image,
-                "-I",
-                "-B",
-                "-c",
-                GUEST,
-            ],
+            self.command(
+                [
+                    "docker",
+                    "run",
+                    "--name",
+                    self.name,
+                    "--rm",
+                    "-i",
+                    "--pull=never",
+                    "--network=none",
+                    "--read-only",
+                    "--pids-limit=48",
+                    "--cpus=1",
+                    "--memory=" + str(memory) + "m",
+                    "--memory-swap=" + str(memory) + "m",
+                    "--ulimit",
+                    "nofile=128:128",
+                    "--security-opt=no-new-privileges",
+                    "--cap-drop=ALL",
+                    "--cap-add=SETUID",
+                    "--cap-add=SETGID",
+                    "--tmpfs",
+                    "/tmp:exec,nosuid,nodev,size=128m,mode=1777",
+                    "--log-driver=none",
+                    "--env",
+                    "HOME=/tmp",
+                    "--env",
+                    "PYTHONHASHSEED=0",
+                    "--entrypoint",
+                    "python3",
+                    image,
+                    "-I",
+                    "-B",
+                    "-c",
+                    GUEST,
+                ]
+            ),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
@@ -151,7 +156,7 @@ class Sandbox:
             self.proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             result = subprocess.run(
-                ["docker", "kill", self.name],
+                self.command(["docker", "kill", self.name]),
                 capture_output=True,
                 stdin=subprocess.DEVNULL,
                 timeout=15,

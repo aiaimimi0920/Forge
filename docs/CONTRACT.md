@@ -50,7 +50,8 @@ Runner 需在 claim 声明 `segmented:true`。`checkpoint` 以租约、步骤和
 
 | 操作 | 输入要点 |
 |---|---|
-| me / projects / workspace | 前两者空对象；me 的 naccount 表示当前站点可发起登录；工作区用 project |
+| me / projects / workspace | 前两者空对象；me 的 naccount 表示当前站点可发起登录；工作区用 project，仅管理员显式传 `includeRunners: true` 时返回含共享节点的 runners |
+| dispatch | 管理员从节点所属项目提交 project、节点 id、revision（初值 0，后取 dispatchRev）、paused 和完整 sharedProjects（至多 8 个其他私有项目 ID）。只适用于有效的可信本地节点；暂停不打断现有租约，忙时不可撤回共享。过期版本返回 409 |
 | naccount | 管理员 Bearer 一次性绑定公共客户端：clientId、callback，见运行手册 |
 | naccountadmin | 仅限本站 HTTPS 管理员 Bearer。`{}` 查询 rev、bound、active；提交 rev 和精确 subject 绑定唯一站点管理员，subject 为 null 撤销。浏览器会话不可调用 |
 | project / access / revoke | name、language、public；project、name、role 和能力；撤销用 id |

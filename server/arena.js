@@ -5,6 +5,7 @@ import { page, upload, shard, draftProblem, snapshot, readableCases } from './da
 import { ensure, digest, secret } from './db.js';
 import { board } from './score.js';
 import { makeJob, visibleJob, validCalibration } from './scheduler.js';
+import { dispatch, fleet, scopes } from './fleet.js';
 const one = z.strictObject({ id: key }),
   scope = z.strictObject({ project: key });
 export const admin = (u) => ensure(u.role === 'admin');
@@ -113,6 +114,7 @@ async function workspaceRows(db, project, user, inside) {
   return { project: p, ...groups };
 }
 export async function arenaApi(db, u, op, x) {
+  if (op === 'dispatch') return dispatch(db, u, x);
   const get = (kind) => db.get(kind, one.parse(x).id);
   if (op === 'projects') {
     if (!u.subject) return (await db.list('project')).filter((p) => member(u, p.id) || p.public);
@@ -162,7 +164,7 @@ export async function arenaApi(db, u, op, x) {
     return safeIdentity(i);
   }
   if (op === 'workspace') {
-    const { project } = scope.parse(x),
+    const { project, includeRunners } = scope.extend({ includeRunners: z.boolean().optional() }).parse(x),
       inside = member(u, project);
     const {
       project: p,
@@ -190,6 +192,7 @@ export async function arenaApi(db, u, op, x) {
             .map((j) => visibleJob(j, u))
         : [],
       people: u.role === 'admin' ? people.map(safeIdentity) : [],
+      ...(includeRunners && u.role === 'admin' ? { runners: await fleet(db, project) } : {}),
       drafts: inside
         ? drafts.filter((d) => u.role === 'admin' || d.owner === u.id).map(({ hash, ...d }) => d)
         : [],
@@ -268,7 +271,7 @@ export async function arenaApi(db, u, op, x) {
         );
       }
       ensure(
-        n.scope === d.scope &&
+        scopes(n).includes(d.scope) &&
           n.role === 'runner' &&
           !n.revoked &&
           n.trusted &&

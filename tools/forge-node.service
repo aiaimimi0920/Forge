@@ -1,0 +1,27 @@
+[Unit]
+Description=Forge private Docker runner
+Wants=network-online.target docker.service
+After=network-online.target docker.service
+
+[Service]
+Type=simple
+DynamicUser=yes
+SupplementaryGroups=docker
+WorkingDirectory=/opt/forge-node
+EnvironmentFile=/etc/forge-node/image.env
+LoadCredentialEncrypted=runner:/etc/forge-node/runner.cred
+ExecStart=/usr/bin/python3 -I -B -c "import sys;sys.path.insert(0,'.');from runner.lan import main;sys.exit(main())" --native-linux --image ${FORGE_IMAGE}
+Restart=on-failure
+RestartSec=30s
+RestartPreventExitStatus=77
+KillMode=mixed
+TimeoutStopSec=3700s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+UMask=0077
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

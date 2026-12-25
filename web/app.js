@@ -1,4 +1,5 @@
 import { $, api, request, btn, table, esc, opts, fmt, short, bar, empty } from './ui.js';
+import { nodeTable } from './fleet.js';
 const sections = {
   home: '项目概览',
   problems: '题库与版本',
@@ -269,22 +270,25 @@ async function render() {
       btn('access', '签发 API 密钥') +
       action('grant', '授权 NAccount 用户') +
       '</div>';
-    body = table(
-      ['名称', '角色', '身份 ID', '位置', '最近领取检查', '操作'],
-      w.people.map((n) => [
-        esc(n.name),
-        n.role + (n.revoked ? '' : n.canRotate ? ' · API' : ' · NAccount'),
-        esc(n.id),
-        n.role === 'runner' ? n.location : '—',
-        n.revoked ? '已撤销' : n.seen ? esc(new Date(n.seen).toLocaleString()) : '—',
-        (n.calibrations ? btn('calibration', '校准数据', n.id) : '') +
-          (n.revoked
-            ? n.calibrations
-              ? ''
-              : '—'
-            : (n.canRotate ? btn('rotate', '换钥', n.id) : '') + btn('revoke', '撤销', n.id, 'danger')),
-      ]),
-    );
+    body =
+      nodeTable(w, projects) +
+      bar('项目授权') +
+      table(
+        ['名称', '角色', '身份 ID', '位置', '最近领取检查', '操作'],
+        w.people.map((n) => [
+          esc(n.name),
+          n.role + (n.revoked ? '' : n.canRotate ? ' · API' : ' · NAccount'),
+          esc(n.id),
+          n.role === 'runner' ? n.location : '—',
+          n.revoked ? '已撤销' : n.seen ? esc(new Date(n.seen).toLocaleString()) : '—',
+          (n.calibrations ? btn('calibration', '校准数据', n.id) : '') +
+            (n.revoked
+              ? n.calibrations
+                ? ''
+                : '—'
+              : (n.canRotate ? btn('rotate', '换钥', n.id) : '') + btn('revoke', '撤销', n.id, 'danger')),
+        ]),
+      );
     const pool = w.cloud;
     body += bar(
       '云端计算池' + (pool?.paused ? ' · 已暂停' : ''),
@@ -358,7 +362,9 @@ async function refresh(selected = project()) {
     [nextUser, nextProjects] = await Promise.all([api('me'), api('projects')]);
     if (nextUser.project !== next) throw Error('身份切换失败，请重新登录');
   }
-  const data = next ? await api('workspace', { project: next }) : null;
+  const data = next
+    ? await api('workspace', { project: next, includeRunners: nextUser.role === 'admin' })
+    : null;
   if (current !== loading) return;
   user = nextUser;
   admin = user.role === 'admin';
@@ -396,7 +402,7 @@ function execute(name, id) {
     page = id;
     return render();
   }
-  return commands(name, id, { w, project: project(), refresh, arena });
+  return commands(name, id, { w, project: project(), projects, refresh, arena });
 }
 $('body').addEventListener('click', (e) => {
   const b = e.target.closest('[data-action]');
@@ -469,7 +475,7 @@ setInterval(async () => {
     current = w;
   try {
     await safe(async () => {
-      const data = await api('workspace', { project: current.project.id });
+      const data = await api('workspace', { project: current.project.id, includeRunners: admin });
       if (before !== view || current !== w || blocked() || project() !== data.project.id) return;
       if (JSON.stringify(data) === JSON.stringify(current)) return;
       const scroll = [...document.querySelectorAll('.board')].map((b) => b.scrollLeft);

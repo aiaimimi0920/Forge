@@ -1,5 +1,6 @@
 import { $, api, modal, field, show, esc, short, download, diff, json } from './ui.js';
 import { partition } from './draft.js';
+import { configureNode } from './fleet.js';
 const sample = {
   code: 'SUM',
   title: '合并计数',
@@ -16,13 +17,14 @@ const sample = {
   ],
 };
 const picker = (key, label, items) => field(key, label, null, items);
-export async function commands(name, id, { w, project, refresh, arena }) {
+export async function commands(name, id, { w, project, projects, refresh, arena }) {
   const mutate = async (op, data) => {
     const r = await api(op, data);
     await refresh(op === 'project' ? r.id : project);
     return r;
   };
   const form = (title, html, fn, submit) => modal(title, html, fn, submit);
+  if (name === 'dispatch') return configureNode(w, projects, id, mutate);
   if (name === 'project')
     return form(
       '新建项目',

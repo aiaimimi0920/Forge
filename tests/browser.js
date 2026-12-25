@@ -56,6 +56,13 @@ test('NAccount-only browser workspace', async (t) => {
     assert((await page.locator('dialog pre').textContent()).includes('得分'));
     await page.keyboard.press('Escape');
     await page.locator('nav [data-id="nodes"]').click();
+    await page.locator('[data-action="dispatch"]').click();
+    await page.locator('select[name=mode]').selectOption('pause');
+    await page.locator('dialog label').filter({ hasText: 'Other' }).locator('select').selectOption('allow');
+    await page.locator('#save').click();
+    const runner = page.locator('tr').filter({ hasText: 'Fixture runner' }).filter({ hasText: '调度设置' });
+    await runner.getByText('已暂停', { exact: true }).waitFor();
+    await runner.getByText('Other', { exact: true }).waitFor();
     await page.locator('[data-action="grant"]').click();
     assert.equal(await page.locator('select[name=role]').inputValue(), 'viewer');
     await page.locator('input[name=name]').fill('Browser viewer');

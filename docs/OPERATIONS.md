@@ -39,6 +39,22 @@
 
 编译、运行、裁判分别开无网络容器；只读根文件系统，无宿主目录映射，不向容器传入 Forge 凭据。Docker CLI 只继承系统路径与本机 Docker 配置所需的环境变量；显式 DOCKER_HOST 仅接受本机 Unix 套接字或 Windows 命名管道。请另行审查 Docker 上下文、配置文件和镜像，环境过滤不能代替这些检查。监督器负责降权，参赛程序用 UID/GID 65534。节点操作者能读取源码和用例并影响结果，不能把不信任的机器登记为可信节点。生产使用前需专用隔离宿主、最小权限、镜像与资源核查、监控和应急关停。
 
+### Windows 用户会话内接入局域网节点
+
+`python -B -m runner.lan --check --image sha256:<完整镜像ID>` 先在 Docker Desktop Linux 引擎实跑隔离样例。可信 Linux 主机可追加 `--ssh <已核验别名> --hostname <实际主机名>`，使用该机的镜像 ID、`/usr/bin/docker` 和本地 Unix 套接字。仅在受控私有项目签发独立 runner 授权，按实测语言设置，不自动批准基准校准。
+
+在可信仓库用 `./tools/lan-node.ps1 -Action Install -Name desktop -Image $image -RunnerToken $secureToken` 安装；远端另用不同名称、独立 `SecureString` 和 `-SshAlias <别名> -ExpectedHost <主机名>`。不要在命令行填写明文。安装只创建当前用户的 `%LOCALAPPDATA%\Forge\Nodes\<名称>` 快照和 DPAPI 凭据，不覆盖已有节点。启动用 `./tools/lan-node.ps1 -Name desktop -Action Start`，将 `Start` 换成 `Status` 检查本会话进程，或 `Stop` 停领并等待在途任务结束。离线和撤销须以正式站心跳及授权为准。
+
+`./tools/lan-node.ps1 -Name desktop -Action AutoStart` 登记当前用户登录时启动，不是开机服务。若使用 SSH 桥接，凭据和领取逻辑留在 Windows，Windows 协调机和 SSH 任一不可用时，远端都不能领新任务。引擎或网络临时中断后会重新检查，不重放旧租约或结果。
+
+### Linux 独立节点与共享
+
+在可信专机准备本机 Docker 引擎及固定镜像，将 `runner/` 的 Python 源文件作为 root 管理的只读快照放到 `/opt/forge-node/runner/`。在 `/opt/forge-node` 执行 `python3 -B -m runner.lan --native-linux --check --image sha256:<完整镜像ID>`。Docker 组具有主机高权限，不能依赖服务降权隔离不可信操作者。
+
+将 `tools/forge-node.service` 安装到 `/etc/systemd/system/`，在仅 root 可写的 `/etc/forge-node/image.env` 写入 `FORGE_IMAGE=sha256:<完整镜像ID>`。通过私有标准输入把独立 runner 凭据（64 位十六进制加换行）交给 `systemd-creds encrypt --with-key=host --name=runner - /etc/forge-node/runner.cred`，文件仅 root 可读；主机密钥不能替代磁盘加密。不要传输管理员密钥或复用桥接凭据。执行 `systemctl daemon-reload`、`systemctl enable --now forge-node`，检查 `systemctl status forge-node` 和站点心跳。停用用 `systemctl stop forge-node`，永久退役还需禁用服务和撤销节点授权。
+
+节点默认只服务所属项目。管理员在“节点与授权”查看在线、忙碌和暂停状态，通过“调度设置”明确勾选可共享的私有项目。共享会允许这台机器处理目标项目的源码和用例，不授予项目成员权限。每台节点跨项目同时只领一个分片；撤回时先暂停、等待在途任务结束，再移除共享。状态来自有效租约和最近 30 秒的心跳，不代表主机 CPU 利用率。
+
 ### 跨机接管验收
 
 跨机模式只使用 SSH 标准输入输出，不转发开发端口。远端通过 Linux memfd 在内存中载入 Runner；本机只转发指定合成题所需的源码、用例、检查点和非凭据标记，不发送管理密钥、节点密钥或真实租约令牌。两端必须使用不同的 Docker 引擎；远端要求本机 Unix 套接字，双方均使用无额外依赖的 standard 配置。
