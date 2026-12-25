@@ -19,6 +19,8 @@
 
 匿名复验：绑定前执行 `node tests/managed-oidc.js <部署SHA> --unbound`，绑定后将 `--unbound` 换成已登记的公开客户端 ID。仅请求正式站，核对部署、登录开关、回调和 PKCE，模拟取消并检查一次性事务；不跟随授权跳转、不携带账户凭据，不能代替真人登录和项目权限验收。
 
+保留 Worker 配置的 `fetch_redirect_error` 和 `global_fetch_strictly_public`：前者支持 OIDC 请求拒绝重定向，后者让同 Zone 的身份服务经公网入口解析。`node --test tests/oidc-worker.test.js` 使用本机 workerd 和离线身份端点；Node.js 单独通过不能证明 Worker 的兼容开关正确。
+
 ## Runner
 
 执行节点主动轮询，不开放入站服务。每个用例租约 90 秒，25 秒续约，失败或过期最多尝试三次；已提交的其他用例保持不变。取消令租约立即失效，运行中的容器在续约确认丢失后终止，非实时抢占。多个节点可领取不同用例。每个身份同一时刻仅领取一个；节点与凭据一一对应。
