@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { digest, ensure, secret } from './db.js';
 import { key, pos } from './schema.js';
-export async function throttle(db, req, op) {
+export async function throttle(db, req, op, sessionLookup) {
   const isAuth = op.startsWith('/auth/');
   const credential = req.headers.get('authorization');
   const ip = req.headers.get('cf-connecting-ip') || 'local';
@@ -9,15 +9,17 @@ export async function throttle(db, req, op) {
   const principal = await digest(JSON.stringify([ip, isAuth ? 'auth' : isHeavy ? 'write' : 'api']));
   const window = Math.floor(Date.now() / 60000);
   const limit = isAuth ? 30 : isHeavy ? 120 : credential ? 1800 : 600;
-  const row = await db
-    .sql(
-      'INSERT INTO quotas VALUES(?,?,1) ON CONFLICT(principal,window) DO UPDATE SET used=used+1 WHERE used<? RETURNING used',
-      principal,
-      window,
-      limit,
-    )
-    .first();
-  ensure(row, '请求过于频繁，请稍后再试', 429);
+  const quota = db.sql(
+    'INSERT INTO quotas VALUES(?,?,1) ON CONFLICT(principal,window) DO UPDATE SET used=used+1 WHERE used<? RETURNING used',
+    principal,
+    window,
+    limit,
+  );
+  // Only the bounded session lookup may accompany the counter. Never run a
+  // business operation or consume its result before the quota check succeeds.
+  const [counter, session] = sessionLookup ? await db.batch([quota, sessionLookup]) : [await quota.all()];
+  ensure(counter.results.length, '请求过于频繁，请稍后再试', 429);
+  return session?.results[0];
 }
 export async function operations(db, u, op, input) {
   ensure(u.role === 'admin');

@@ -24,8 +24,9 @@ export function setup(t) {
       batch(rows) {
         sqlite.exec('BEGIN');
         try {
-          rows.forEach((r) => r.run());
+          const results = rows.map((r) => r.all());
           sqlite.exec('COMMIT');
+          return results;
         } catch (e) {
           sqlite.exec('ROLLBACK');
           throw e;

@@ -3,6 +3,47 @@ import test from 'node:test';
 import { arenaApi } from '../server/arena.js';
 import { setup } from './database.js';
 
+test('NAccount directory lists only active grants and public projects without switching implicitly', async (t) => {
+  const { db } = setup(t);
+  const project = (visible = false) => db.create('project', 'root', { public: visible });
+  const own = project(),
+    next = project(),
+    hidden = project(),
+    open = project(true);
+  const grant = (p, subject = 'viewer-a') => db.create('identity', p.id, { role: 'viewer', subject });
+  const user = grant(own),
+    other = grant(next);
+  await db.save(own, next, hidden, open, user, other, grant(hidden, 'viewer-b'), grant(open, 'viewer-b'));
+  const directory = async () => {
+    const projects = await arenaApi(db, user, 'projects', {});
+    assert(!JSON.stringify(projects).includes('viewer-'));
+    return new Map(projects.map((p) => [p.id, p.switchIdentity]));
+  };
+  assert.deepEqual(
+    await directory(),
+    new Map([
+      [own.id, undefined],
+      [next.id, other.id],
+      [open.id, undefined],
+    ]),
+  );
+  const view = (project) => arenaApi(db, user, 'workspace', { project });
+  await assert.rejects(view(next.id), { status: 403 });
+  await assert.rejects(view(crypto.randomUUID()), { status: 404 });
+  other.revoked = true;
+  await db.save(other);
+  assert.deepEqual(
+    await directory(),
+    new Map([
+      [own.id, undefined],
+      [open.id, undefined],
+    ]),
+  );
+  user.revoked = true;
+  await db.save(user, grant(own));
+  await assert.rejects(directory(), { status: 403 });
+});
+
 test('workspace snapshot keeps public, owner and administrator projections separate', async (t) => {
   const { db } = setup(t);
   const p = db.create('project', 'root', { public: true });

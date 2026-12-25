@@ -1,6 +1,7 @@
 import { jwtVerify, createRemoteJWKSet, errors } from 'jose';
 import { Fault, ensure, secret, digest } from './db.js';
 import { adminBinding, loginClient } from './naccount.js';
+import { throttle } from './operations.js';
 const issuer = 'https://auth.aiaimimi.com';
 const cookie = (req, name) =>
   req.headers
@@ -12,9 +13,13 @@ const flags = '; Path=/; HttpOnly; SameSite=Lax; Secure; Max-Age=';
 const remaining = (expires) => Math.max(0, Math.floor((expires - Date.now()) / 1000));
 const admin = { id: 'admin', role: 'admin', name: '管理员' };
 const projectSession = (id, client) => id + ':oidc:' + client;
-export async function resolve(req, env, db) {
+export async function resolve(req, env, db, path = new URL(req.url).pathname) {
+  const op = path.startsWith('/auth/') ? path : path.slice(5);
   const header = req.headers.get('Authorization');
-  if (header !== null) {
+  const token = header === null && cookie(req, 'forge');
+  if (!token) {
+    await throttle(db, req, op);
+    if (header === null) return { role: 'guest' };
     ensure(/^Bearer [^ ]{16,256}$/.test(header), '无效访问密钥', 401);
     const hash = await digest(header.slice(7));
     if (env.FORGE_ADMIN_KEY?.length >= 32 && (await digest(env.FORGE_ADMIN_KEY)) === hash) return admin;
@@ -26,20 +31,17 @@ export async function resolve(req, env, db) {
     ensure(!user.revoked);
     return user;
   }
-  const token = cookie(req, 'forge');
-  if (!token) return { role: 'guest' };
   // Read the session, public client and project grant in one D1 snapshot. Match
   // only an indexed record ID here; the complete session marker is checked below.
-  const row = await db
-    .sql(
-      `SELECT s.identity, i.*, c.data AS clientConfig FROM sessions s
+  const lookup = db.sql(
+    `SELECT s.identity, i.*, c.data AS clientConfig FROM sessions s
        LEFT JOIN records i ON i.id=substr(s.identity,1,instr(s.identity,':')-1) AND i.kind='identity'
        LEFT JOIN records c ON c.id='naccount-client' AND c.kind='config' AND c.scope='root'
-       WHERE s.digest=? AND s.expires>?`,
-      await digest(token),
-      Date.now(),
-    )
-    .first();
+       WHERE changes()=1 AND s.digest=? AND s.expires>?`,
+    await digest(token),
+    Date.now(),
+  );
+  const row = await throttle(db, req, op, lookup);
   if (!row) return { role: 'guest' };
   const client = await loginClient(req, env, db, row.clientConfig);
   // Never accept legacy admin:<digest> or project-key sessions, even before expiry.

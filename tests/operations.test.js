@@ -125,6 +125,44 @@ test('auth quotas reject excess requests and do not persist credentials', async 
   await assert.rejects(throttle(db, req, '/auth/login'), { status: 429 });
   assert(!JSON.stringify(sqlite.prepare('SELECT * FROM quotas').all()).includes('private-session'));
 });
+test('a cookie read charges one quota, denies excess before business reads and rechecks expiry', async (t) => {
+  const { sqlite, env, db } = setup(t);
+  Object.assign(env, { FORGE_ORIGIN: origin, NACCOUNT_CLIENT_ID: 'fixture' });
+  let now = 120000;
+  t.mock.method(Date, 'now', () => now);
+  const grant = db.create('identity', crypto.randomUUID(), { role: 'viewer', subject: 'viewer' });
+  await db.save(grant);
+  const value = crypto.randomUUID();
+  sqlite
+    .prepare('INSERT INTO sessions VALUES(?,?,?)')
+    .run(await digest(value), grant.id + ':oidc:fixture', now + 60000);
+  const read = (op, headers = {}) =>
+    worker.fetch(
+      new Request(origin + '/api/' + op, {
+        method: 'POST',
+        body: '{}',
+        headers: { Origin: origin, 'Content-Type': 'application/json', Cookie: 'forge=' + value, ...headers },
+      }),
+      env,
+    );
+  const batch = t.mock.method(env.DB, 'batch');
+  assert.equal((await (await read('me')).json()).id, grant.id);
+  assert.equal(batch.mock.callCount(), 1);
+  assert.equal(batch.mock.calls[0].arguments[0].length, 2);
+  const used = () => sqlite.prepare('SELECT used FROM quotas WHERE window=2').get().used;
+  assert.equal(used(), 1);
+  sqlite.exec('UPDATE quotas SET used=599');
+  assert.equal((await (await read('me')).json()).role, 'viewer');
+  const prepare = t.mock.method(env.DB, 'prepare');
+  const denied = await read('projects');
+  assert.equal(denied.status, 429);
+  assert(!JSON.stringify(await denied.json()).includes(grant.id));
+  assert.equal(prepare.mock.callCount(), 2);
+  assert.equal(used(), 600);
+  assert.equal((await read('me', { Authorization: 'Bearer invalid' })).status, 401);
+  now += 60000;
+  assert.equal((await (await read('me')).json()).role, 'guest');
+});
 test('deployed health requires a usable secret without disclosing it', async () => {
   const env = {
     FORGE_REVISION: '1'.repeat(40),

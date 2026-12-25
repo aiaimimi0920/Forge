@@ -20,6 +20,7 @@ export function store(env) {
     operation = op;
   };
   const sql = (q, ...args) => env.DB.prepare(q).bind(...args);
+  const batch = (statements) => env.DB.batch(statements);
   const decode = (r) => ({
     ...JSON.parse(r.data),
     id: r.id,
@@ -120,5 +121,5 @@ export function store(env) {
     );
     return (await query.all()).results.map(decode);
   }
-  return { get, list, create, save, put, read, sql, decode, trials, audit };
+  return { get, list, create, save, put, read, sql, batch, decode, trials, audit };
 }

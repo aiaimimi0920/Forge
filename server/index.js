@@ -75,9 +75,11 @@ async function route(req, env) {
   ensure(!origin || origin === url.origin);
   if (req.method === 'GET' && path.startsWith('/auth/failed/')) return loginFailurePage(path);
   const db = store(env);
-  await throttle(db, req, path.startsWith('/auth/') ? path : path.slice(5));
-  if (path === '/auth/session') return new Response(null, { status: 404 });
-  const u = await resolve(req, env, db);
+  if (path === '/auth/session') {
+    await throttle(db, req, path);
+    return new Response(null, { status: 404 });
+  }
+  const u = await resolve(req, env, db, path);
   if (path.startsWith('/auth/')) return auth(req, env, db, u);
   ensure(req.method === 'POST', '仅支持 POST', 405);
   const op = path.slice(5),

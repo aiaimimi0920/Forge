@@ -2,7 +2,6 @@ import { z } from 'zod';
 import { key, label, lang, contest, submission, identity } from './schema.js';
 import { schedule, checkAncestor, lineage } from './seasons.js';
 import { page, upload, shard, draftProblem, snapshot, readableCases } from './datasets.js';
-import { memberships } from './auth.js';
 import { ensure, digest, secret } from './db.js';
 import { board } from './score.js';
 import { makeJob, visibleJob, validCalibration } from './scheduler.js';
@@ -83,33 +82,59 @@ async function workspaceRows(db, project, user, inside) {
         : ['version', 'arena'];
   const rows = await db
     .sql(
-      `SELECT id,scope,kind,rev,created,
+      `WITH parent AS (SELECT * FROM records WHERE id=? AND kind='project')
+       SELECT id,scope,kind,rev,created,data,NULL AS completed FROM parent
+       UNION ALL
+       SELECT id,scope,kind,rev,created,
        CASE WHEN kind='job' THEN json_remove(data,'$.leases','$.checks','$.parts','$.attempts') ELSE data END AS data,
        CASE WHEN kind='job' THEN (SELECT count(*) FROM json_each(records.data,'$.parts')) END AS completed
-     FROM records WHERE scope=? AND kind IN (SELECT value FROM json_each(?))
+     FROM records WHERE scope=(SELECT id FROM parent WHERE ? OR json_extract(data,'$.public')=1)
+       AND kind IN (SELECT value FROM json_each(?))
        AND (?='admin' OR kind IN ('version','arena') OR
          (json_extract(data,'$.owner')=? AND (kind!='job' OR json_extract(data,'$.stage')!='final')))
      ORDER BY kind,created`,
       project,
+      Number(inside),
       JSON.stringify(kinds),
       user.role,
       user.id ?? null,
     )
     .all();
+  const parent = rows.results.find((r) => r.kind === 'project');
+  ensure(parent, '记录不存在', 404);
+  const p = db.decode(parent);
+  ensure(inside || p.public);
   for (const row of rows.results) {
+    if (row.kind === 'project') continue;
     const item = db.decode(row);
     if (row.kind === 'job') item.completed = row.completed;
     groups[row.kind].push(item);
   }
-  return groups;
+  return { project: p, ...groups };
 }
 export async function arenaApi(db, u, op, x) {
   const get = (kind) => db.get(kind, one.parse(x).id);
   if (op === 'projects') {
-    const grants = u.subject ? await memberships(db, u.subject) : [];
-    return (await db.list('project'))
-      .filter((p) => member(u, p.id) || p.public || grants.some((g) => g.scope === p.id))
-      .map((p) => ({ ...p, switchIdentity: grants.find((g) => g.scope === p.id && g.id !== u.id)?.id }));
+    if (!u.subject) return (await db.list('project')).filter((p) => member(u, p.id) || p.public);
+    // The active_subject index guarantees at most one live grant per project.
+    const { results } = await db
+      .sql(
+        `SELECT p.*, i.id AS grantId FROM records p
+       LEFT JOIN records i ON i.kind='identity' AND i.scope=p.id
+         AND json_extract(i.data,'$.subject')=? AND json_extract(i.data,'$.revoked') IS NULL
+       WHERE p.kind='project' AND (json_extract(p.data,'$.public')=1 OR i.id IS NOT NULL)
+       ORDER BY p.created`,
+        u.subject,
+      )
+      .all();
+    ensure(
+      results.some((r) => r.id === u.scope && r.grantId === u.id),
+      '请管理员核对主体授权',
+    );
+    return results.map((r) => ({
+      ...db.decode(r),
+      switchIdentity: r.grantId && r.grantId !== u.id ? r.grantId : undefined,
+    }));
   }
   if (op === 'project') {
     admin(u);
@@ -137,10 +162,10 @@ export async function arenaApi(db, u, op, x) {
     return safeIdentity(i);
   }
   if (op === 'workspace') {
-    const p = await db.get('project', scope.parse(x).project),
-      inside = member(u, p.id);
-    ensure(inside || p.public);
+    const { project } = scope.parse(x),
+      inside = member(u, project);
     const {
+      project: p,
       version: versions,
       arena: arenas,
       job: jobs,
@@ -149,7 +174,7 @@ export async function arenaApi(db, u, op, x) {
       package: packages,
       task: tasks,
       pool: pools,
-    } = await workspaceRows(db, p.id, u, inside);
+    } = await workspaceRows(db, project, u, inside);
     const visible = versions
       .filter((v) => inside || v.public)
       .map(({ hash, requirements, ...v }) => (inside ? { ...v, requirements } : v));
