@@ -38,7 +38,7 @@ const files = root
     };
 const c = {
   accountId: '0'.repeat(32),
-  server: { name: 'forge-demo', url: 'https://forge-demo.example.workers.dev' },
+  server: { name: 'prod-forge', url: 'https://prod-forge.example.workers.dev' },
   database: { name: 'forge-db', id: crypto.randomUUID() },
   bucket: { id: 'forge-bucket' },
 };
@@ -68,15 +68,44 @@ for (const [kind, data] of Object.entries({
   insert.run(crypto.randomUUID(), 'scope', kind, 2, JSON.stringify(data), Date.now());
 let expectedBackup;
 const prefix = 'https://api.cloudflare.com/client/v4/accounts/' + c.accountId;
+const custom = 'https://forge.aiaimimi.com';
+let domain,
+  activeOrigin = c.server.url,
+  assignments = 0;
+const health = [];
 globalThis.fetch = async (url, opts) => {
   assert.equal(opts.redirect, 'error');
-  if (url === c.server.url + '/health')
+  if (url === c.server.url + '/health' || url === custom + '/health') {
+    assert(!opts.headers);
+    if (url.startsWith(custom)) assert(domain);
+    health.push([url, live]);
     return Response.json({ revision: live, ready: true, schema: 1, service: 'forge' });
+  }
   assert(url.startsWith(prefix));
   assert.equal(opts.headers.Authorization, 'Bearer ' + secrets.CLOUDFLARE_API_TOKEN);
   const path = url.slice(prefix.length);
   let result;
   if (path === db) result = { uuid: c.database.id, name: c.database.name };
+  else if (path === '/workers/domains?per_page=100&page=1') result = domain ? [domain] : [];
+  else if (path === '/workers/scripts/prod-forge/domains/records') {
+    assert.equal(opts.method, 'PUT');
+    assert.deepEqual(JSON.parse(opts.body), {
+      origins: [{ hostname: 'forge.aiaimimi.com' }],
+      override_scope: false,
+      override_existing_origin: false,
+      override_existing_dns_record: false,
+    });
+    assert(!domain);
+    assignments++;
+    domain = {
+      id: 'f'.repeat(40),
+      hostname: 'forge.aiaimimi.com',
+      service: 'prod-forge',
+      environment: 'production',
+    };
+    result = true;
+  } else if (path === '/workers/scripts/prod-forge/subdomain')
+    result = { enabled: fault === 'alias', previews_enabled: false };
   else if (path === bucket) result = { name: c.bucket.id };
   else if (path === '/workers/subdomain') result = { subdomain: fault === 'origin' ? 'foreign' : 'example' };
   else if (path === bucket + '/domains/managed') result = { enabled: fault === 'public' };
@@ -100,6 +129,7 @@ globalThis.fetch = async (url, opts) => {
         },
         { name: 'STORE', type: 'r2_bucket', bucket_name: c.bucket.id },
         { name: 'FORGE_REVISION', type: 'plain_text', text: fault === 'revision' ? next : live },
+        { name: 'FORGE_ORIGIN', type: 'plain_text', text: activeOrigin },
         { name: 'FORGE_ADMIN_KEY', type: fault === 'secret' ? 'plain_text' : 'secret_text' },
       ],
     };
@@ -138,6 +168,9 @@ const command = async (file, args, opt) => {
   const settings = JSON.parse(await files.readFile('forge.sba.json', 'utf8'));
   assert.equal(settings.d1_databases[0].database_id, c.database.id);
   assert.equal(settings.r2_buckets[0].bucket_name, c.bucket.id);
+  assert.equal(settings.workers_dev, !c.server.customOrigin);
+  assert.equal(settings.vars.FORGE_ORIGIN, c.server.customOrigin || c.server.url);
+  assert(!settings.routes && !settings.route);
   assert(!JSON.stringify(settings).includes(secrets.FORGE_ADMIN_KEY));
   const [, cmd, op, sub, key] = args;
   if (cmd === 'deploy') assert(args.includes('--no-experimental-provision'));
@@ -172,6 +205,8 @@ const command = async (file, args, opt) => {
     assert.equal(cmd, 'deploy');
     assert.equal(op, '--secrets-file');
     assert.equal(JSON.parse(await files.readFile(sub, 'utf8')).FORGE_ADMIN_KEY, secrets.FORGE_ADMIN_KEY);
+    if (c.server.customOrigin) assert(domain);
+    activeOrigin = settings.vars.FORGE_ORIGIN;
     live = settings.vars.FORGE_REVISION;
     writes++;
   }
@@ -205,7 +240,13 @@ async function run(action, n) {
     request,
     environment: secrets,
     adapter: adapters(command, files),
-    checkpoint: async () => {},
+    checkpoint: async (event) => {
+      if (event.resources.length)
+        assert.equal(
+          event.resources.some((r) => r.key === 'target-1'),
+          !!c.server.customOrigin,
+        );
+    },
   });
   for (const path of ['.forge/deploy.json', '.forge/backup.sql', '.forge/readback.sql']) {
     assert(!(root ? existsSync(path) : memory.has(path)), path);
@@ -282,6 +323,35 @@ try {
   live = revision;
   fault = 'emptyTable';
   assert.equal(await run('update', sample++), 'succeeded');
+  fault = undefined;
+  live = revision;
+  const count = writes;
+  for (const invalid of [custom + '/', custom + '.evil.example', 'http://forge.aiaimimi.com', null]) {
+    c.server.customOrigin = invalid;
+    assert.notEqual(await run('update', sample++), 'succeeded');
+  }
+  c.server.customOrigin = custom;
+  domain = {
+    id: 'a'.repeat(32),
+    hostname: 'forge.aiaimimi.com',
+    service: 'other',
+    environment: 'production',
+  };
+  assert.notEqual(await run('update', sample++), 'succeeded');
+  assert.equal(writes, count);
+  domain = null;
+  health.length = 0;
+  assert.equal(await run('update', sample++), 'succeeded');
+  assert.deepEqual(health.slice(-2), [
+    [custom + '/health', revision],
+    [custom + '/health', next],
+  ]);
+  live = revision;
+  assert.equal(await run('update', sample++), 'succeeded');
+  live = revision;
+  fault = 'alias';
+  assert.notEqual(await run('update', sample++), 'succeeded');
+  assert.equal(assignments, 1);
   console.log(
     'SpringBok SDK offline: deploy/update, nonempty DB, duplicate install, damaged backup, lost records and secret cleanup verified',
   );

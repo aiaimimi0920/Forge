@@ -301,6 +301,18 @@ test('OIDC rejects invalid signatures, claims and identity mismatches', async (t
   }
 });
 
+test('production aliases cannot serve assets, login, health or authenticated APIs', async (t) => {
+  const f = await fixture(t);
+  f.env.FORGE_REVISION = 'a'.repeat(40);
+  for (const path of ['/', '/health', '/api/me', '/auth/login', '/auth/callback?code=secret']) {
+    const r = await worker.fetch(new Request('https://obsolete.example.invalid' + path), f.env);
+    assert.equal(r.status, 421);
+    assert.equal(r.headers.get('location'), null);
+    assert.equal(r.headers.get('set-cookie'), null);
+  }
+  assert.equal(f.requests.length, 0);
+});
+
 test('OIDC requires an active grant for the verified subject', async (t) => {
   const f = await fixture(t, { claims: { sub: 'unknown' }, info: { sub: 'unknown' } });
   const { finish } = await f.start();

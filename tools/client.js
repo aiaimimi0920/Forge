@@ -1,4 +1,5 @@
 export function endpoint(value) {
+  if (value === 'production') return 'https://forge.aiaimimi.com';
   const url = new URL(value || 'http://127.0.0.1:8791');
   if (
     (url.protocol !== 'https:' &&

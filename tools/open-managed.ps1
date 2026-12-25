@@ -11,15 +11,15 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 if (!$IsWindows) { throw 'This launcher requires Windows CurrentUser DPAPI.' }
 $root = Join-Path $env:LOCALAPPDATA 'Forge'
-$binding = Join-Path $root 'production-site.dpapi'
+$binding = Join-Path $root 'production-domain.dpapi'
 $keyPath = Join-Path $root 'production-admin.dpapi'
-$pattern = '\Ahttps://prod-forge\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.workers\.dev\z'
+$production = 'https://forge.aiaimimi.com'
 $utf8 = [Text.UTF8Encoding]::new($false, $true)
 $cipher = [IO.File]::ReadAllText($keyPath, $utf8)
 $entropy = [Security.Cryptography.SHA256]::HashData($utf8.GetBytes('Forge site v1:' + $cipher))
 $scope = [Security.Cryptography.DataProtectionScope]::CurrentUser
 if ($PSCmdlet.ParameterSetName -eq 'Pin') {
-    if ($PinOrigin -cnotmatch $pattern) { throw 'Invalid production origin.' }
+    if ($PinOrigin -cne $production) { throw 'Invalid production origin.' }
     $sealed = [Security.Cryptography.ProtectedData]::Protect($utf8.GetBytes($PinOrigin), $entropy, $scope)
     $file = [IO.File]::Open($binding, 'CreateNew', 'Write', 'None')
     try { $file.Write($sealed) } finally { $file.Dispose() }
@@ -28,7 +28,7 @@ if ($PSCmdlet.ParameterSetName -eq 'Pin') {
 }
 $bytes = [Security.Cryptography.ProtectedData]::Unprotect([IO.File]::ReadAllBytes($binding), $entropy, $scope)
 $origin = $utf8.GetString($bytes)
-if ($origin -cnotmatch $pattern) { throw 'Invalid site binding.' }
+if ($origin -cne $production) { throw 'Invalid site binding.' }
 $verify = $PSCmdlet.ParameterSetName -eq 'Verify'
 if ($verify -and ($Project -cnotmatch '\A[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}\z' -or
     $Proof -cnotmatch '\A[a-f0-9]{64}\z')) { throw 'Expected a project UUID and preservation proof.' }

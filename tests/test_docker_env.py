@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from runner import sandbox
-from runner.__main__ import images
+from runner.__main__ import api, images
 from tests import crosshost
 
 LOCAL = {
@@ -35,6 +35,17 @@ class DockerEnvironment(unittest.TestCase):
         self.parent = LOCAL | dict.fromkeys(PRIVATE, "fixture-secret")
         self.parent["FORGE_IMAGES"] = '{"standard":"fixture:1"}'
         self.enterContext(patch.object(os, "environ", self.parent.copy()))
+
+    def test_explicit_production_endpoint(self):
+        os.environ["FORGE_URL"] = "production"
+        with patch("runner.__main__.build_opener") as build:
+            send = build.return_value.open
+            send.side_effect = TimeoutError()
+            with self.assertRaises(TimeoutError):
+                api("claim", {})
+            self.assertEqual(
+                send.call_args.args[0].full_url, "https://forge.aiaimimi.com/api/claim"
+            )
 
     def test_run_and_cleanup_share_only_local_settings(self):
         with (

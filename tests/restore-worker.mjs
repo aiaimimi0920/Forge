@@ -49,7 +49,7 @@ try {
 
   for await (const line of createInterface({ input: process.stdin })) {
     const [url, headers, body, revision] = JSON.parse(line);
-    assert.equal(new URL(url).origin, 'https://prod-forge.offline.workers.dev');
+    assert.equal(new URL(url).origin, 'https://forge.offline.invalid');
     const req = new Request(url, { method: body ? 'POST' : 'GET', headers, body: body || undefined });
     const res = await worker.fetch(req, {
       DB,

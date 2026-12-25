@@ -20,6 +20,8 @@ class NoRedirect(HTTPRedirectHandler):
 
 def api(op, payload):
     url = os.environ.get("FORGE_URL", "http://127.0.0.1:8791")
+    if url == "production":
+        url = "https://forge.aiaimimi.com"
     u = urlparse(url)
     if (
         not u.hostname

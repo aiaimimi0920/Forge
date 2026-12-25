@@ -4,6 +4,8 @@
 
 [题目与接口](docs/CONTRACT.md) · [研发与部署](docs/OPERATIONS.md) · [Windows 管理员登录](docs/OPERATIONS.md#windows-管理员登录) · [验收记录与缺口](docs/ACCEPTANCE.md)
 
+正式站点：[forge.aiaimimi.com](https://forge.aiaimimi.com)。Runner、CLI 和 MCP 显式设置 `FORGE_URL=production` 时使用此 HTTPS 原点，未设置仍指向本机，避免误将测试数据发往生产。平台仍为开发版。
+
 ## 本机试用
 
 在仓库根目录执行。准备 Node.js ≥22.19、Python 3.12 和能运行 Linux 容器的 Docker。控制面不要求 Docker；只有本地评测和对应测试需要它。开发库和对象存储都在本机 `.wrangler/`。

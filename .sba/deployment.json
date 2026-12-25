@@ -12,7 +12,7 @@
     }
   ],
   "defaults": {
-    "server": { "naccountClientId": "" },
+    "server": { "naccountClientId": "", "customOrigin": "" },
     "database": {},
     "bucket": {}
   },
@@ -34,6 +34,13 @@
     {
       "path": ["server", "naccountClientId"],
       "label": "NAccount Client ID",
+      "type": "text",
+      "required": false,
+      "template": null
+    },
+    {
+      "path": ["server", "customOrigin"],
+      "label": "Forge HTTPS origin",
       "type": "text",
       "required": false,
       "template": null
@@ -65,6 +72,11 @@
     {
       "kind": "worker",
       "path": ["server", "name"],
+      "account": "runtime"
+    },
+    {
+      "kind": "domain",
+      "path": ["server", "customOrigin"],
       "account": "runtime"
     }
   ],

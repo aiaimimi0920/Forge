@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import { previews } from './preview.mjs';
+import { origin, validateDomain, inventory, attach, checkExposure } from './domain.mjs';
 import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createHash } from 'node:crypto';
@@ -19,6 +20,7 @@ function settings(ctx) {
       /^[a-f0-9-]{36}$/.test(c.database.id),
   );
   const u = new URL(c.server.url);
+  validateDomain(c, ctx.request.action);
   if (c.server.naccountClientId) check(/^[A-Za-z0-9._:-]{1,120}$/.test(c.server.naccountClientId));
   check(
     u.origin === c.server.url &&
@@ -30,14 +32,17 @@ function settings(ctx) {
   );
   return c;
 }
-async function ready(ctx, sha, published = false) {
+async function ready(ctx, sha, published = false, previousOrigin) {
   const c = settings(ctx);
-  // A new workers.dev route can lag publication. Only retry the public GET, never a write.
-  for (const ms of published ? [0, 1000, 2500, 5000, 10000] : [0]) {
+  // DNS and certificate issuance can lag attachment. Retry only public GETs.
+  const waits = [0, 1000, 2500, 5000, 10000];
+  if (c.server.customOrigin) waits.push(...Array(12).fill(10000));
+  for (const ms of published ? waits : [0]) {
+    if (ctx.remainingMs() < ms + 8000) return false;
     if (ms) await delay(ms, undefined, { signal: ctx.signal });
     try {
       const signal = AbortSignal.any([ctx.signal, AbortSignal.timeout(6000)]);
-      const res = await fetch(c.server.url + '/health', { signal, redirect: 'error' });
+      const res = await fetch((previousOrigin || origin(c)) + '/health', { signal, redirect: 'error' });
       if (!res.ok) continue;
       const data = await res.json();
       if (data.ready === true && data.service === 'forge' && data.revision === sha && data.schema === 1)
@@ -86,14 +91,14 @@ async function cf(ctx, path, body, method = body ? 'POST' : 'GET', allowAbsent =
     check(
       data.result &&
         typeof data.result === 'object' &&
-        Array.isArray(data.result) === path.includes('/objects?'),
+        Array.isArray(data.result) === (path.includes('/objects?') || path.startsWith('/workers/domains?')),
     );
   if (path.startsWith('/r2/buckets?')) check(!data.result_info?.cursor);
   if (path.includes('/objects?'))
     check(data.result_info === undefined || data.result_info?.is_truncated === false);
   return data.result;
 }
-function bindings(c, worker, sha) {
+function bindings(c, worker, sha, expectedOrigin = origin(c)) {
   const has = (name, type, match = () => true) =>
     worker?.bindings?.some((b) => b.name === name && b.type === type && match(b));
   check(
@@ -104,6 +109,7 @@ function bindings(c, worker, sha) {
     ) &&
       has('STORE', 'r2_bucket', (b) => b.bucket_name === c.bucket.id) &&
       has('FORGE_REVISION', 'plain_text', (b) => b.text === sha) &&
+      has('FORGE_ORIGIN', 'plain_text', (b) => b.text === expectedOrigin) &&
       has('FORGE_ADMIN_KEY', 'secret_text'),
   );
 }
@@ -121,11 +127,20 @@ async function guard(ctx, fresh = false) {
   );
   check(managed.enabled === false && Array.isArray(custom.domains) && custom.domains.length === 0);
   if (ctx.request.action === 'destroy-preview') return check(existing);
+  const domainId = c.server.customOrigin ? await inventory(ctx, cf) : null;
   if (ctx.request.action === 'update') {
-    bindings(c, existing, ctx.request.previous.sourceSha);
-    return check(await ready(ctx, ctx.request.previous.sourceSha));
+    const previousOrigin = domainId ? origin(c) : c.server.url;
+    bindings(c, existing, ctx.request.previous.sourceSha, previousOrigin);
+    check(await ready(ctx, ctx.request.previous.sourceSha, false, previousOrigin));
+    if (c.server.customOrigin && !domainId) {
+      const [config] = await cf(ctx, '/d1/database/' + c.database.id + '/query', {
+        sql: "SELECT id FROM records WHERE kind='config' AND id='naccount-client' LIMIT 1",
+      });
+      check(config.success === true && config.results.length === 0 && !c.server.naccountClientId);
+    }
+    return domainId;
   }
-  check(existing === null);
+  check(existing === null && !domainId);
   if (fresh) {
     const objects = await cf(ctx, bucket + '/objects?per_page=1');
     check(Array.isArray(objects) && objects.length === 0);
@@ -142,6 +157,9 @@ async function probe(ctx) {
     worker = await cf(ctx, '/workers/scripts/' + c.server.name + '/settings');
   check(db.uuid === c.database.id && db.name === c.database.name && bucket.name === c.bucket.id);
   return [
+    ...(c.server.customOrigin
+      ? [{ key: 'target-1', versionDigest: hash(JSON.stringify([origin(c), await inventory(ctx, cf)])) }]
+      : []),
     { key: 'resource-database', versionDigest: hash(JSON.stringify([db.uuid, db.version, db.file_size])) },
     { key: 'resource-bucket', versionDigest: hash(JSON.stringify([bucket.name, bucket.creation_date])) },
     {
@@ -197,16 +215,17 @@ export function adapters(exec = promisify(execFile), files = filesystem) {
     const base = JSON.parse(await readFile('wrangler.jsonc', 'utf8'));
     Object.assign(base, {
       name: c.server.name,
-      workers_dev: true,
+      workers_dev: !c.server.customOrigin,
       preview_urls: false,
       vars: {
         FORGE_REVISION: ctx.request.sourceSha,
-        FORGE_ORIGIN: c.server.url,
+        FORGE_ORIGIN: origin(c),
         NACCOUNT_CLIENT_ID: c.server.naccountClientId || undefined,
       },
       d1_databases: [{ binding: 'DB', database_id: c.database.id, database_name: c.database.name }],
       r2_buckets: [{ binding: 'STORE', bucket_name: c.bucket.id }],
     });
+    check(!('routes' in base) && !('route' in base));
     if (isolated) {
       base.vars = {
         FORGE_REVISION: ctx.request.sourceSha,
@@ -217,7 +236,9 @@ export function adapters(exec = promisify(execFile), files = filesystem) {
     await writeFile(config, JSON.stringify(base), { flag: 'wx' });
     if (ctx.request.action !== 'destroy-preview') await wrangler(ctx, ['deploy', '--dry-run']);
   }
+  let domainId;
   async function publish(ctx) {
+    const c = settings(ctx);
     await guard(ctx, true);
     await wrangler(ctx, ['d1', 'migrations', 'apply', 'DB', '--remote', '--force']);
     const file = '.forge/deploy.json';
@@ -226,12 +247,25 @@ export function adapters(exec = promisify(execFile), files = filesystem) {
       mode: 0o600,
     });
     try {
-      await guard(ctx);
+      const prior = await guard(ctx);
+      if (c.server.customOrigin && ctx.request.action === 'update') {
+        domainId = await attach(ctx, cf, prior);
+        if (!prior) {
+          check(await ready(ctx, ctx.request.previous.sourceSha, true));
+          bindings(
+            c,
+            await cf(ctx, '/workers/scripts/' + c.server.name + '/settings'),
+            ctx.request.previous.sourceSha,
+            c.server.url,
+          );
+          check((await inventory(ctx, cf)) === domainId);
+        }
+      }
       await wrangler(ctx, ['deploy', '--secrets-file', file]);
     } finally {
       await unlink(file);
     }
-    const c = settings(ctx);
+    if (c.server.customOrigin && ctx.request.action === 'deploy') domainId = await attach(ctx, cf, null);
     for (const ms of [0, 1000, 2500, 5000, 10000]) {
       if (ms) await delay(ms, undefined, { signal: ctx.signal });
       const worker = await cf(ctx, '/workers/scripts/' + c.server.name + '/settings');
@@ -294,6 +328,7 @@ export function adapters(exec = promisify(execFile), files = filesystem) {
     if (published && passed) {
       const c = settings(ctx);
       bindings(c, await cf(ctx, '/workers/scripts/' + c.server.name + '/settings'), ctx.request.sourceSha);
+      if (c.server.customOrigin) await checkExposure(ctx, cf, domainId);
     }
     return { checks: [{ id: 'service-ready', passed }] };
   };

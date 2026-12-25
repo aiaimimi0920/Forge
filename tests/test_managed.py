@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from tests import managed as m
 
-ORIGIN = "https://prod-forge.offline.workers.dev"
+ORIGIN = "https://forge.offline.invalid"
 IMAGE = "sha256:" + "b" * 64
 SHA = "c" * 40
 BASE = ["--origin", ORIGIN, "--sha", SHA]
@@ -55,6 +55,7 @@ class ManagedTests(unittest.TestCase):
         cls.addClassCleanup(cls.close)
 
     def setUp(self):
+        self.enterContext(patch.object(m, "ORIGIN", r"https://forge\.offline\.invalid"))
         self.ops = []
         self.sha = SHA
         self.corrupt = None
@@ -335,6 +336,10 @@ class ManagedTests(unittest.TestCase):
 
 
 class ArgumentsTests(unittest.TestCase):
+    def test_production_origin(self):
+        site = "https://forge.aiaimimi.com"
+        self.assertEqual(m.parse(["--origin", site] + BASE[2:] + SEED).origin, site)
+
     def test_invalid_options(self):
         for bad in (
             BASE + ["--action", "seed"],
@@ -359,6 +364,10 @@ class ArgumentsTests(unittest.TestCase):
                 BASE + SEED + ["--origin", origin]
                 for origin in (
                     "http://prod-forge.offline.workers.dev",
+                    "https://prod-forge.other.workers.dev",
+                    "https://forge.aiaimimi.com.evil.example",
+                    "https://forge.aiaimimi.com@evil.example",
+                    "https://forge.aiaimimi.com/",
                     ORIGIN + "/",
                     ORIGIN + "@evil.workers.dev",
                     "https://prod-forge.bad.offline.workers.dev",
@@ -371,11 +380,11 @@ class ArgumentsTests(unittest.TestCase):
                 contextlib.redirect_stderr(io.StringIO()),
                 self.assertRaises(SystemExit),
             ):
-                m.parse(bad)
+                m.parse(["--origin", "https://forge.aiaimimi.com"] + bad[2:])
 
     def test_no_proxy_redirect_or_admin_write_in_verify(self):
         with patch.object(m, "build_opener") as opener:
-            call = m.client(ORIGIN, "a" * 64)
+            call = m.client("https://forge.aiaimimi.com", "a" * 64)
             proxy, redirect = opener.call_args.args
             self.assertEqual(proxy.proxies, {})
             self.assertIsNone(redirect.redirect_request())

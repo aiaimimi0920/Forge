@@ -37,7 +37,7 @@ from tests.managed_project import (
     snapshot,
 )
 
-ORIGIN = r"https://prod-forge\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.workers\.dev"
+ORIGIN = r"https://forge\.aiaimimi\.com"
 READS = {
     "health",
     "me",

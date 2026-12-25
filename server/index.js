@@ -34,6 +34,9 @@ async function payload(req) {
 async function route(req, env) {
   const url = new URL(req.url),
     path = url.pathname;
+  // An obsolete provider alias must not accept credentials or serve the workspace.
+  if (env.FORGE_REVISION && env.FORGE_ORIGIN && url.origin !== env.FORGE_ORIGIN)
+    return new Response('Misdirected Request', { status: 421 });
   if (path === '/health') {
     const row = await env.DB.prepare(
       'SELECT 1 AS ok FROM records,quotas,audit,sessions,transactions LIMIT 0',

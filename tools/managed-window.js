@@ -2,11 +2,7 @@ import { chromium } from 'playwright-core';
 
 let stage = 'input';
 async function open(origin, flag) {
-  if (
-    !/^https:\/\/prod-forge\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.workers\.dev$/.test(origin) ||
-    process.stdin.isTTY ||
-    (flag && flag !== '--check')
-  )
+  if (origin !== 'https://forge.aiaimimi.com' || process.stdin.isTTY || (flag && flag !== '--check'))
     throw Error('input');
   process.stdin.setEncoding('utf8');
   let value = '';

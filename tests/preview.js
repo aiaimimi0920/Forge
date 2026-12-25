@@ -52,6 +52,15 @@ const request = {
 };
 assert.throws(() => boundary({ ...request, environment: 'live' }));
 assert.throws(() => boundary({ ...request, configuration: original }));
+const withDomain = structuredClone(request);
+const prior = withDomain.context.source;
+const publicSite = 'https://forge.aiaimimi.com';
+prior.configuration.server.customOrigin = publicSite;
+assert.throws(() => boundary(withDomain));
+prior.resources.push({ key: 'target-1', kind: 'domain', remoteId: publicSite, name: publicSite, accountId });
+boundary(withDomain);
+withDomain.configuration.server.customOrigin = publicSite;
+assert.throws(() => boundary(withDomain));
 const src = new DatabaseSync(':memory:'),
   dst = new DatabaseSync(':memory:');
 const migrate = (db, file) => db.exec(readFileSync('migrations/' + file + '.sql', 'utf8'));

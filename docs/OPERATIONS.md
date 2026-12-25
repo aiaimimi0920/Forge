@@ -11,6 +11,8 @@
 
 ### NAccount 接入
 
+本站唯一生产回调为 `https://forge.aiaimimi.com/auth/callback`，不登记 workers.dev 或预升级地址。先确认正式域名绑定及 HTTPS、受管版本和数据保全，再写入客户端 ID。NAccount 的管理身份不等于 Forge 管理员。
+
 先确定唯一的 HTTPS 站点。在 NAccount 登记 Forge 独立公共客户端（spa），权限为 `openid profile`，授权码模式、PKCE S256、无客户端密钥，唯一回调为完整的 `<FORGE_ORIGIN>/auth/callback`。Forge 固定验证发行方、端点、签名、受众、令牌时效和用户信息主体。登录交易一次性消费，并绑定发起时的浏览器、客户端及回调；旧格式未完成的交易需重新登录。API 密钥方式签出的会话最多到令牌过期或签发后 300 秒，取较早者。退出只结束本站会话。
 
 首装可直接指定 `server.naccountClientId`。若登记时要先有实际域名，可留空，部署后由管理员用 Forge 管理密钥调用 `node tools/forge.js naccount <输入文件>`。文件仅含 `{"clientId":"公共客户端ID","callback":"https://实际站点/auth/callback"}`。先核对登记结果；该接口仅允许已配置 HTTPS 原点上的管理员 Bearer 写入一次，拒绝会话、不同回调、重复绑定、附加字段和覆盖部署值。写入 D1 后刷新登录框。绑定不会自动授权任何用户；按项目用 `access` 为准确主体授予所需角色。未配置时登录框只显示密钥登录。
@@ -70,7 +72,9 @@
 
 ## SpringBok
 
-`.sba/manifest.json` v3 与 `.sba/deployment.json` v2 描述单账号 Worker、D1、R2 和可选 NAccount Client ID。适配器部署版本与产品发布版本独立。仅使用本账号 workers.dev 原点，发布前复核目标、私有桶和旧版本；首装拒绝已有 Worker、业务表或非空桶。禁止 Wrangler 自动创建资源。SpringBok 注入独立的 32–256 位可见 ASCII 管理密钥，建议使用 32 字节安全随机数的十六进制编码。不将管理凭据、私有题目、开发密钥或数据库打入应用包。更新适配器备份 D1 到指定私有 R2 并读回校验，再执行迁移、发布、绑定、健康及记录修订检查。备份可能含敏感数据，须限制访问、配置保留策略并做恢复演练。数据库备份不包含 R2 源码和题包，须另行保护对象存储。
+`.sba/manifest.json` v3 与 `.sba/deployment.json` v2 描述单账号 Worker、D1、R2 和可选 NAccount Client ID。适配器部署版本与产品发布版本独立。发布前复核目标、私有桶和旧版本；首装拒绝已有 Worker、业务表或非空桶。禁止 Wrangler 自动创建资源。SpringBok 注入独立的 32–256 位可见 ASCII 管理密钥，建议使用 32 字节安全随机数的十六进制编码。不将管理凭据、私有题目、开发密钥或数据库打入应用包。更新适配器备份 D1 到指定私有 R2 并读回校验，再执行迁移、发布、绑定、健康及记录修订检查。备份可能含敏感数据，须限制访问、配置保留策略并做恢复演练。数据库备份不包含 R2 源码和题包，须另行保护对象存储。
+
+适配器 0.0.13 增加可选 `server.customOrigin`。保留原 `server.url` 供账号归属核对与未选域名的实例使用。生产迁移用 SpringBok 同实例 `domainMigration: true`，只选择已登记 Zone 下的 `forge` 子域，新增目标必须为 `https://forge.aiaimimi.com`，不替换 Worker、凭据或存储。拒绝覆盖 DNS、其他服务和已有客户端配置。先绑定并探测旧版 HTTPS，再发布新版本、禁用 workers.dev 和预览别名。若绑定后校验失败，核对原任务、域名和版本，不自动重试或删除。隔离预升级不继承生产域名。
 
 升级时须暂停业务写入。适配器拒绝复用已有的 `.forge/` 目录，禁用 Wrangler 磁盘日志，上传前重新核对桶的私有状态，并在退出备份步骤时清理执行器上的 SQL 文件。更新前后比对最多 10,000 条业务记录的 ID、类型、项目、创建时间、修订号及已发布版本、分片与任务的主要对象引用；不读取所有对象，不等于全量内容校验。异常或回执不明时先核对原任务和实例头，不重提部署。
 
@@ -80,7 +84,7 @@
 
 仅在受信任的 Windows 账户、已审核的本地仓库与依赖上运行。需要 PowerShell 7.4 或更高版本、本项目 Node 依赖和本机 Chrome。先由部署管理员安全配置 `%LOCALAPPDATA%\Forge\production-admin.dpapi`（当前用户用 `ConvertFrom-SecureString` 生成的 DPAPI 密文，UTF-8 无 BOM，不带换行）。不要把管理密钥放在命令行、仓库或环境变量中。
 
-首次配置时，对照 SpringBok 回执独立核准专用实例地址，再在仓库根目录执行 `pwsh -NoProfile -File ./tools/open-managed.ps1 -PinOrigin https://prod-forge.<子域>.workers.dev`（替换整个示例地址）。这一步不联网，不覆盖已有绑定；`production-site.dpapi` 绑定当前用户、原点和密钥密文。已绑定的机器不用重复执行。更换站点或密钥时需要管理员重新核实并安全更新本机配置。
+首次配置或正式域名迁移后，对照 SpringBok 回执独立核准专用实例地址，再在仓库根目录执行 `pwsh -NoProfile -File ./tools/open-managed.ps1 -PinOrigin https://forge.aiaimimi.com`。这一步不联网，不覆盖已有绑定；`production-domain.dpapi` 绑定当前用户、原点和密钥密文。旧的 `production-site.dpapi` 不再读取，也不自动回退。更换站点或密钥时需要管理员重新核实并安全更新本机配置。
 
 - `pwsh -NoProfile -File ./tools/open-managed.ps1`：核实部署状态并打开独立的 Chrome 管理窗口。只有临时会话经私有标准输入传给子进程，浏览器不接触管理密钥。使用后点退出并关窗；正常关闭时启动器会向服务器注销会话。若进程异常中断且注销未确认，会话最长有效 8 小时。
 - 加 `-Check` 可无头验证管理员身份、四个工作区入口及退出。加 `-Revision <完整提交SHA>` 可限定部署版本。
@@ -88,7 +92,7 @@
 
 ### 同实例升级验收
 
-仅对已批准的独立站点运行 `python -B -m tests.managed`。每步显式传 `--origin https://prod-forge.<子域>.workers.dev --sha <当前部署的完整提交SHA>`，管理密钥由安全启动器通过私有标准输入传入一行，不可作为参数、环境变量或日志。先用 SpringBok 核实来源、实例、资源与域名，禁用代理和重定向不代表目标可信。
+仅对已批准的独立站点运行 `python -B -m tests.managed`。每步显式传 `--origin https://forge.aiaimimi.com --sha <当前部署的完整提交SHA>`，管理密钥由安全启动器通过私有标准输入传入一行，不可作为参数、环境变量或日志。先用 SpringBok 核实来源、实例、资源与域名，禁用代理和重定向不代表目标可信。proof 含原点，切域时应在切换前读取原实例，以已批准的新原点计算预期摘要；不能在切换后用新数据反推基线。
 
 1. `--action preflight --image sha256:<本机镜像ID>`：只读核实版本、身份、本机 Docker 和已有合成项目数。
 2. `--action seed --image sha256:<本机镜像ID>`：只建一次私有 F002 项目，使用真实接口发布、评测、终测、归档并撤权。保存返回的项目 ID 和 proof。失败应先查原项目的作业、撤权和审计，禁止盲目重建。仅在先前正式任务全部已取消、零结果、节点已撤权且历史完整时，方可用 `--action retry --project <原ID> --image sha256:<本机镜像ID>` 在同一场次新提交。

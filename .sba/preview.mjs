@@ -12,8 +12,10 @@ function inventory(c, rows) {
     ['resource-bucket', 'r2', c.bucket.id, c.bucket.id],
     ['target-0', 'worker', c.server.name, c.server.name],
   ];
+  if (c.server.customOrigin)
+    expected.push(['target-1', 'domain', c.server.customOrigin, c.server.customOrigin]);
   check(
-    rows.length === 3 &&
+    rows.length === expected.length &&
       expected.every(([key, kind, id, name]) =>
         rows.some(
           (r) =>
@@ -28,6 +30,7 @@ function inventory(c, rows) {
 }
 export function boundary({ environment, configuration: c, context, action }) {
   check(/^test-[a-f0-9]{12}$/.test(environment));
+  check(!c.server.customOrigin);
   check(
     c.server.name === environment + '-forge' &&
       c.database.name === environment + '-forge-database' &&
@@ -95,7 +98,7 @@ export function previews({ settings, cf, ready, wrangler, prepare, guard, files 
     boundary(ctx.request);
     const [db, bucket, worker] = await resources(ctx);
     check(db && bucket && !worker);
-    const original = { ...ctx, request: { ...ctx.request, configuration: source(ctx) } };
+    const original = { ...ctx, request: { ...ctx.request, action: 'verify', configuration: source(ctx) } };
     check(await ready(original, ctx.request.context.source.sourceSha));
     copy = await summary(ctx);
     proof = { id: hash(JSON.stringify(copy)), createdAt: Date.now() };

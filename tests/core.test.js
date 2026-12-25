@@ -192,6 +192,8 @@ test('director never forwards its ticket to research service', async () => {
   assert.deepEqual(seen, ['tick', 'proposal']);
 });
 test('client refuses plain HTTP and embedded credentials', () => {
+  assert.equal(endpoint('production'), 'https://forge.aiaimimi.com');
+  assert.equal(endpoint(), 'http://127.0.0.1:8791');
   for (const url of ['http://example.org', 'https://x:y@host', 'file:///tmp/x'])
     assert.throws(() => endpoint(url));
 });
