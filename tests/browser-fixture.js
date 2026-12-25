@@ -48,6 +48,14 @@ export async function prepareBrowser(t, context) {
       memoryMB: 512,
     }),
   );
+  await routeBrowser(t, context, env, claims);
+  delete env.NACCOUNT_CLIENT_ID;
+  return () => {
+    env.NACCOUNT_CLIENT_ID = client;
+  };
+}
+
+export async function routeBrowser(t, context, env, claims) {
   env.FORGE_ADMIN_KEY = crypto.randomUUID();
   const provision = await worker.fetch(
     new Request(origin + '/api/naccountadmin', {
@@ -58,7 +66,6 @@ export async function prepareBrowser(t, context) {
     env,
   );
   assert.equal(provision.status, 200);
-  delete env.NACCOUNT_CLIENT_ID;
   const errors = [];
   await context.route('**/*', async (route, request) => {
     try {
@@ -106,7 +113,4 @@ export async function prepareBrowser(t, context) {
     }
   });
   t.after(() => assert.deepEqual(errors, []));
-  return () => {
-    env.NACCOUNT_CLIENT_ID = client;
-  };
 }

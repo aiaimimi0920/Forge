@@ -1,0 +1,286 @@
+dialog:has(.author, .review) {
+  width: min(1000px, 96vw);
+}
+dialog:has(.workbench) {
+  width: min(1360px, 97vw);
+}
+dialog:has(.workbench, .author, .review) {
+  max-height: 95dvh;
+  scrollbar-gutter: stable;
+  overflow-wrap: anywhere;
+}
+dialog:has(.workbench, .author) > .bar {
+  margin-bottom: 10px;
+}
+dialog:has(.workbench) footer {
+  margin-top: 10px;
+}
+dialog:has(.author, .review) footer {
+  position: sticky;
+  bottom: -1px;
+  background: var(--panel);
+  border-top: 1px solid var(--line);
+  padding: 10px 0;
+  margin-top: 8px;
+}
+dialog:has(.author) #issue:not(:empty) {
+  bottom: 58px;
+}
+.author .bar,
+.coding .bar {
+  margin: 0 0 10px;
+}
+.author label {
+  margin: 0;
+  min-width: 0;
+}
+.author .bar label,
+.author .actions label {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.author input[type='file'] {
+  max-width: 100%;
+}
+.author .actions {
+  margin: 14px 0;
+  gap: 12px;
+}
+.author input[type='checkbox'] {
+  accent-color: var(--yellow);
+}
+.limits,
+.case-row,
+.workbench {
+  display: grid;
+  gap: 12px;
+}
+.limits {
+  grid-template-columns: 1.3fr 2.5fr 1fr 1fr;
+}
+.case-row,
+.headings {
+  display: grid;
+  gap: 12px;
+  grid-template-columns: 105px 1fr 1fr 90px;
+  align-items: center;
+  margin-top: 10px;
+}
+.headings {
+  font-size: 12px;
+  color: var(--dim);
+}
+.case-row textarea {
+  height: 65px;
+  min-height: 54px;
+}
+.case-row button {
+  padding: 6px;
+}
+.preview {
+  margin: 14px 0 22px;
+}
+.preview label {
+  grid-template-rows: auto 1fr;
+}
+.preview .statement,
+.preview textarea {
+  height: clamp(140px, 20vh, 280px);
+  overflow: auto;
+  resize: none;
+}
+.preview .statement {
+  margin: 6px 0 0;
+}
+.statement {
+  padding: 16px;
+  margin: 18px 0;
+  white-space: pre-wrap;
+  line-height: 1.75;
+  border-left: 3px solid var(--yellow);
+  background: var(--paper);
+  color: var(--black);
+  overflow-wrap: anywhere;
+}
+.statement h3 {
+  display: inline;
+  font-size: 16px;
+}
+.statement pre,
+.statement code {
+  background: color-mix(in srgb, var(--black) 7%, var(--paper));
+  color: var(--black);
+}
+.statement code {
+  padding: 2px 4px;
+}
+.match {
+  margin-bottom: 12px;
+}
+.match:empty {
+  display: none;
+}
+.match select {
+  max-width: min(100%, 720px);
+}
+.workbench {
+  grid-template-columns: minmax(0, 4fr) minmax(0, 6fr);
+  gap: 22px;
+}
+.workbench > section {
+  overflow: auto;
+  max-height: calc(95dvh - 226px);
+  min-height: 260px;
+  scrollbar-gutter: stable;
+  padding: 4px 8px 6px 4px;
+}
+.workbench .coding {
+  border-left: 1px solid var(--line);
+  padding-left: 20px;
+}
+.editor {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 5px;
+}
+.editor:focus-within {
+  border-color: var(--yellow);
+}
+.editor #lines,
+.editor #code {
+  font: 14px/1.65 var(--mono);
+  padding: 12px;
+  white-space: pre;
+}
+.editor #lines {
+  color: var(--dim);
+  text-align: right;
+  user-select: none;
+  overflow: hidden;
+  contain: size;
+  min-width: 6ch;
+  min-height: 0;
+  padding-bottom: 40px;
+  padding-inline: 6px;
+  border-right: 1px solid var(--line);
+}
+.editor #code {
+  height: clamp(170px, 31dvh, 480px);
+  tab-size: 4;
+  background: transparent;
+  outline: none;
+  box-shadow: none;
+  border: 0;
+}
+.coding small {
+  display: block;
+  margin-top: 6px;
+}
+.submit-line {
+  margin: 12px 0 0;
+}
+dialog details {
+  border-top: 1px solid var(--line);
+  margin-top: 10px;
+}
+dialog summary {
+  cursor: pointer;
+  padding: 9px 0;
+  font-weight: 500;
+}
+dialog details pre {
+  margin: 5px 0;
+  max-height: 26dvh;
+}
+.report {
+  margin: 14px 0;
+  overflow-wrap: anywhere;
+}
+#return-code {
+  float: right;
+  font-size: 12px;
+  padding: 2px 8px;
+}
+.coding:has(#return-code) #code:not(:focus) {
+  height: clamp(145px, 18dvh, 260px);
+}
+.report progress {
+  width: 100%;
+  height: 7px;
+  margin: 8px 0;
+  accent-color: var(--blue);
+}
+.report :has(.bad) + progress {
+  accent-color: var(--red);
+}
+.report :has(.good) + progress {
+  accent-color: var(--green);
+}
+.report details[open] pre {
+  min-height: 46px;
+}
+.bad {
+  color: color-mix(in srgb, var(--red) 80%, var(--ink));
+}
+.light .bad {
+  color: color-mix(in srgb, var(--red) 68%, black);
+}
+#issue:not(:empty) {
+  padding: 10px 0;
+  position: sticky;
+  bottom: 0;
+  background: var(--panel);
+}
+@media (max-width: 850px) {
+  dialog:has(.workbench, .author, .review) {
+    padding: 14px;
+    max-width: 98vw;
+    scrollbar-gutter: auto;
+  }
+  .limits,
+  .case-row {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .case-row {
+    border-top: 1px solid var(--line);
+    padding: 10px 0;
+  }
+  .headings {
+    display: none;
+  }
+  .case-row button {
+    grid-column: 2;
+    grid-row: 1;
+  }
+  .workbench {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+  }
+  .workbench > section {
+    max-height: none;
+    min-height: 0;
+    overflow: visible;
+    padding: 3px;
+  }
+  .workbench .reading {
+    max-height: 42dvh;
+    overflow: auto;
+  }
+  .workbench .coding {
+    border: 0;
+    border-top: 1px solid var(--line);
+    padding: 12px 3px 0;
+  }
+  .coding .bar button {
+    padding: 6px;
+  }
+  .editor #lines,
+  .editor #code {
+    font-size: 16px;
+    padding-inline: 7px;
+  }
+}

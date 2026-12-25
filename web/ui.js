@@ -72,6 +72,7 @@ export function modal(title, html, submit, label = '确认') {
     save = $('#save');
   $('#title').textContent = title;
   $('#fields').innerHTML = html;
+  d.scrollTop = 0;
   $('#issue').textContent = '';
   save.hidden = !submit;
   save.textContent = label;
@@ -87,9 +88,9 @@ export function modal(title, html, submit, label = '确认') {
       await submit(Object.fromEntries(new FormData(form)));
       if (form.onsubmit === handler) d.close();
     } catch (err) {
-      $('#issue').textContent = err.message;
+      if (form.onsubmit === handler) $('#issue').textContent = err.message;
     } finally {
-      save.disabled = false;
+      if (form.onsubmit === handler) save.disabled = false;
     }
   };
 }

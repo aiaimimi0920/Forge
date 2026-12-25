@@ -1,5 +1,7 @@
 import { $, api, request, btn, table, esc, opts, fmt, short, bar, empty } from './ui.js';
 import { nodeTable } from './fleet.js';
+import { verdict } from './report.js';
+import { clearBuffers, canRetry } from './solve.js';
 const sections = {
   home: '项目概览',
   problems: '题库与版本',
@@ -24,11 +26,6 @@ const project = () => $('#project').value,
   by = (rows, id) => rows.find((x) => x.id === id);
 const action = (name, text, id) => btn(name, '＋ ' + text, id, 'primary');
 const labels = {
-  queued: '排队中',
-  running: '评测中',
-  done: '已完成',
-  failed: '失败',
-  cancelled: '已取消',
   active: '进行中',
   paused: '已暂停',
   official: '正式',
@@ -39,18 +36,19 @@ const state = (k) => '<span class="' + (k === 'done' ? 'good' : '') + '">' + esc
 const list = (rows, fn) => rows.map((v) => [v.id, fn(v)]);
 function jobs(rows) {
   return table(
-    ['提交', '竞赛', '参赛者', '语言', '阶段', '状态', '进度', '得分', '中位 ms', '操作'],
+    ['提交', '竞赛', '参赛者', '语言', '阶段', '状态', '已处理', '得分', '中位 ms', '操作'],
     rows.map((j) => [
       btn('job', short(j.id), j.id, 'link'),
       esc(by(w.arenas, j.arena)?.title),
       esc(j.name),
       j.language,
       state(j.stage),
-      state(j.state),
+      verdict(j),
       '<progress max="' + j.total + '" value="' + j.completed + '"></progress>' + j.completed + '/' + j.total,
       fmt(j.scores?.score),
       fmt(j.scores?.ms),
       btn('source', '源码', j.id) +
+        (participant && canRetry(w, j) ? btn('retry', '修改重交', j.id) : '') +
         (['queued', 'running'].includes(j.state) ? btn('cancel', '取消', j.id, 'danger') : '') +
         (admin && j.state === 'done'
           ? j.stage === 'official'
@@ -74,7 +72,8 @@ function versions() {
         v.type,
         v.languages.join(' / '),
         short(v.id),
-        btn('problem', '查看题面', v.id) + (admin ? btn('arena', '创建竞赛', v.id) : ''),
+        btn('problem', participant ? '查看题面与做题' : '查看题面', v.id) +
+          (admin ? btn('arena', '创建竞赛', v.id) : ''),
       ]),
     '暂无发布版本',
   );
@@ -115,7 +114,7 @@ async function render() {
     primary = author
       ? action('draft', '新建题目')
       : participant && w.arenas.length
-        ? action('submit', '提交算法')
+        ? action('submit', '开始做题')
         : '';
     body =
       '<div class="summary">' +
@@ -163,7 +162,7 @@ async function render() {
       if (!Object.hasOwn(b.ranks, rank) && rank !== 'pareto') rank = 'score';
       const ids = rank === 'pareto' ? b.pareto : b.ranks[rank];
       const closed = a.frozen || (a.end && Date.now() >= a.end);
-      primary = participant && !closed && a.start <= Date.now() ? action('submit', '提交算法', a.id) : '';
+      primary = participant && !closed && a.start <= Date.now() ? action('submit', '开始做题', a.id) : '';
       body =
         bar(
           '竞赛场次',
@@ -366,6 +365,7 @@ async function refresh(selected = project()) {
     ? await api('workspace', { project: next, includeRunners: nextUser.role === 'admin' })
     : null;
   if (current !== loading) return;
+  if (user && user.id !== nextUser.id) clearBuffers();
   user = nextUser;
   admin = user.role === 'admin';
   if (!admin && (page === 'nodes' || page === 'research')) page = 'home';
@@ -402,7 +402,15 @@ function execute(name, id) {
     page = id;
     return render();
   }
-  return commands(name, id, { w, project: project(), projects, refresh, arena });
+  const origin = project();
+  const go = (section, match) => {
+    if (document.body.hidden || origin !== project()) return;
+    page = section;
+    if (match) arena = match;
+    $('main').scrollTop = 0;
+    return safe(() => refresh());
+  };
+  return commands(name, id, { w, project: project(), projects, refresh, arena, participant, user, go });
 }
 $('body').addEventListener('click', (e) => {
   const b = e.target.closest('[data-action]');
@@ -416,6 +424,7 @@ $('#create').onclick = () => execute('project');
 $('#reload').onclick = () => safe(() => refresh());
 const sessions = typeof BroadcastChannel === 'function' ? new BroadcastChannel('forge-session') : null;
 function leaveWorkspace() {
+  clearBuffers();
   ++loading;
   ++view;
   clearProjectLink();

@@ -39,6 +39,8 @@
 
 ## 复验条件
 
+`node tests/workbench.js` 单独验证出题、审核、普通成员做题、错误反馈、修改重交、榜单与源码恢复。需要本机 Chrome、Python 和 Docker 的默认评测镜像，不依赖已有项目或真实 NAccount。三个离线签名身份通过浏览器访问真实 Worker 处理逻辑，SQLite 和对象存储在内存中；调度器领取用例后由本机 Docker 实评 Python。可传入本机一次性截图路径前缀。该项不代表线上部署或跨机验收。
+
 按根目录 README 启动服务。常规联调指向本机 8791，应使用专用开发库；测试记录保留。`tests.crosshost` 和 `tests.managed` 仅在已授权的明确目标上按[运行手册](OPERATIONS.md)执行。先运行 e2e，浏览器与独立消费需要已生成的八题项目。`python -B -m tests.consumer <全新本机输出目录>` 不覆盖旧目录。浏览器使用本机 Chrome，可用 FORGE_TEST_BROWSER 指定已安装的兼容通道。SpringBok 声明检查为 `node ../SpringBok/pages/check-example.mjs <Forge绝对路径>`；SDK 测试默认相邻仓库，可传绝对 SDK 模块路径。没有相邻仓库时不能据此宣称集成已验。
 
 生命周期测试默认使用内存文件系统。若还要检验本机文件操作，将 `FORGE_TEST_TMP` 设置为已有的一次性临时目录；测试为每次运行创建新子目录，不覆盖原数据。

@@ -99,7 +99,7 @@ test('NAccount-only browser workspace', async (t) => {
         assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
       }
       await page.getByText('＋ 新建题目', { exact: true }).click();
-      await page.locator('dialog textarea').waitFor();
+      await page.locator('dialog textarea[name=statement]').waitFor();
       await page.keyboard.press('Escape');
       assert(!(await page.locator('dialog').isVisible()));
       await page.locator('#theme').click();

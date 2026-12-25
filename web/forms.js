@@ -1,26 +1,15 @@
-import { $, api, modal, field, show, esc, short, download, diff, json } from './ui.js';
-import { partition } from './draft.js';
+import { api, modal, field, show, esc, short, download, diff, json } from './ui.js';
+import { authorProblem, review } from './author.js';
+import { openWorkbench, openReport, openSource } from './solve.js';
 import { configureNode } from './fleet.js';
-const sample = {
-  code: 'SUM',
-  title: '合并计数',
-  type: 'standard',
-  statement: '读入两个整数，输出它们的和。',
-  timeMs: 3000,
-  memoryMB: 256,
-  cases: [
-    { tier: 'sample', input: '2 3', expected: '5' },
-    { tier: 'dev', input: '0 3', expected: '3' },
-    { tier: 'official', input: '7 9', expected: '16' },
-    { tier: 'final', input: '-3 7', expected: '4' },
-    { tier: 'general', input: '0 0', expected: '0' },
-  ],
-};
 const picker = (key, label, items) => field(key, label, null, items);
-export async function commands(name, id, { w, project, projects, refresh, arena }) {
+export async function commands(name, id, context) {
+  const { w, project, projects, refresh, go } = context;
   const mutate = async (op, data) => {
     const r = await api(op, data);
-    await refresh(op === 'project' ? r.id : project);
+    if (op === 'arena') await go('arena', r.id);
+    else if (op === 'draft' || op === 'publish') await go('problems');
+    else await refresh(op === 'project' ? r.id : project);
     return r;
   };
   const form = (title, html, fn, submit) => modal(title, html, fn, submit);
@@ -37,24 +26,7 @@ export async function commands(name, id, { w, project, projects, refresh, arena 
       (d) => mutate(name, { name: d.name, language: d.language, public: d.visibility === 'public' }),
       '创建项目',
     );
-  if (name === 'draft') {
-    const d = id ? await api('edit', { id }) : null;
-    form(
-      d ? '编辑工作草稿' : '新建题目',
-      '<label>从本地导入题目包<input type="file" accept=".json" id="file"></label>' +
-        field('content', '题目定义 · JSON（含私有数据）', d?.problem || sample, 'json'),
-      async (v) =>
-        mutate(
-          name,
-          await partition(api, { project, id: d?.id, rev: d?.rev, problem: JSON.parse(v.content) }),
-        ),
-      '保存草稿',
-    );
-    $('#file').onchange = async (e) => {
-      if (e.target.files[0]) $('textarea').value = await e.target.files[0].text();
-    };
-    return;
-  }
+  if (name === 'draft') return authorProblem(id, w.project, mutate);
   if (name === 'publish') {
     const d = await api('edit', { id });
     if (d.problem.shards) {
@@ -71,12 +43,7 @@ export async function commands(name, id, { w, project, projects, refresh, arena 
       };
       return read(0);
     }
-    return form(
-      '审核并冻结版本',
-      '<pre>' + esc(json(d.problem)) + '</pre>',
-      () => mutate(name, { id, rev: d.rev }),
-      '确认发布',
-    );
+    return form('审核并冻结版本', review(d.problem), () => mutate(name, { id, rev: d.rev }), '确认发布');
   }
   if (name === 'arena')
     return form(
@@ -107,34 +74,8 @@ export async function commands(name, id, { w, project, projects, refresh, arena 
         }),
       '创建竞赛',
     );
-  if (name === 'submit') {
-    const a =
-      w.arenas.find((a) => a.id === (id || arena)) ||
-      w.arenas.findLast((a) => !a.frozen && a.start <= Date.now() && (!a.end || Date.now() < a.end)) ||
-      w.arenas.at(-1);
-    const language = w.versions.find((v) => v.id === a.version).languages[0];
-    const filename = { python: 'main.py', cpp: 'main.cpp', rust: 'main.rs' }[language];
-    return form(
-      '提交算法',
-      picker(
-        'arena',
-        '竞赛',
-        [a, ...w.arenas.filter((row) => row !== a)].map((row) => [row.id, row.title]),
-      ) +
-        picker('stage', '评测阶段', [
-          ['official', '正式评测'],
-          ['dev', '开发评测'],
-        ]) +
-        field(
-          'source',
-          '多文件源码包 · JSON',
-          { language, files: { [filename]: '' }, params: {}, parents: [], note: '' },
-          'json',
-        ),
-      (d) => mutate(name, { ...JSON.parse(d.source), arena: d.arena, stage: d.stage }),
-      '提交评测',
-    );
-  }
+  if (['submit', 'problem', 'retry'].includes(name)) return openWorkbench(context, name, id);
+  if (name === 'job') return openReport(context, id);
   if (name === 'cloudstate') return show('云端计算池 · 预留并非账单', await api('cloudstate', { project }));
   if (name === 'calibration') return show('节点校准记录', w.people.find((n) => n.id === id).calibrations);
   if (name === 'rotate') {
@@ -364,22 +305,7 @@ export async function commands(name, id, { w, project, projects, refresh, arena 
         .join('\n') + (truncated ? '\n仅展示前 100 个可访问节点。' : ''),
     );
   }
-  if (['problem', 'source', 'job'].includes(name)) {
-    const read = async (offset = 0) => {
-      const r = await api(name, name === 'source' ? { id } : { id, offset });
-      const text =
-        name === 'problem'
-          ? r.title + '\n\n' + r.statement + '\n\n' + json({ ...r, statement: undefined })
-          : json(r);
-      return modal(
-        { problem: '题面与开发集', source: '算法源码', job: '评测报告' }[name],
-        '<pre>' + esc(text) + '</pre>',
-        r.next != null ? () => read(r.next) : undefined,
-        '下一页',
-      );
-    };
-    return read();
-  }
+  if (name === 'source') return openSource(context, id);
   const labels = {
     cancel: '取消评测',
     freeze: '冻结竞赛',
