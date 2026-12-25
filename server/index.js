@@ -1,6 +1,6 @@
 import { ZodError } from 'zod';
 import { Fault, ensure, store } from './db.js';
-import { auth, resolve } from './auth.js';
+import { auth, failedCallback, loginFailurePage, resolve } from './auth.js';
 import { bindClient, loginClient } from './naccount.js';
 import { arenaApi } from './arena.js';
 import { runner } from './scheduler.js';
@@ -70,6 +70,7 @@ async function route(req, env) {
   if (!path.startsWith('/api/') && !path.startsWith('/auth/')) return env.ASSETS.fetch(req);
   const origin = req.headers.get('Origin');
   ensure(!origin || origin === url.origin);
+  if (req.method === 'GET' && path.startsWith('/auth/failed/')) return loginFailurePage(path);
   const db = store(env);
   await throttle(db, req, path.startsWith('/auth/') ? path : path.slice(5));
   const u = await resolve(req, env, db);
@@ -122,6 +123,9 @@ export default {
         console.error('forge request failed', e.name);
         res = Response.json({ error: '服务异常，请检查运行环境' }, { status: 500 });
       }
+      // Drop OAuth parameters even when a request failed before entering auth().
+      if (!env.FORGE_PREVIEW && req.method === 'GET' && new URL(req.url).pathname === '/auth/callback')
+        res = failedCallback(res.status);
     }
     const out = new Response(res.body, res);
     out.headers.set('Cache-Control', 'no-store');

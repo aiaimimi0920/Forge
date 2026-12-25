@@ -92,6 +92,19 @@ async function rejected(f, response, reason, status) {
   assert.doesNotMatch(body, /offline-code|offline-access|private-message/);
 }
 
+test('early callback failures discard authorization parameters without bypassing throttling', async (t) => {
+  const f = await fixture(t);
+  const { finish } = await f.start();
+  const bad = new Request(redirect + '?code=offline-code', { headers: { Authorization: 'invalid' } });
+  await rejected(f, await worker.fetch(bad, f.env), 'service', 503);
+  f.sqlite.exec('UPDATE quotas SET used=30');
+  await rejected(f, await finish(), 'limited', 429);
+  assert.equal((await f.get('/auth/login')).status, 429);
+  assert.equal(f.requests.length, 1);
+  assert.equal(f.sqlite.prepare('SELECT count(*) AS n FROM sessions').get().n, 0);
+  assert.equal((await f.get('/auth/failed/unknown')).status, 403);
+});
+
 test('public client can be bound once, only by admin bearer at the configured origin', async (t) => {
   const f = await fixture(t);
   delete f.env.NACCOUNT_CLIENT_ID;

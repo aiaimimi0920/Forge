@@ -2,7 +2,7 @@
   "schemaVersion": 3,
   "id": "forge-arena",
   "name": "Forge · 算法熔炉",
-  "version": "0.0.10",
+  "version": "0.0.11",
   "entrypoint": "entry.mjs",
   "runtime": {
     "runner": "ubuntu-24.04",
@@ -27,8 +27,5 @@
       "timeoutSeconds": 600
     }
   },
-  "secrets": [
-    "CLOUDFLARE_API_TOKEN",
-    "FORGE_ADMIN_KEY"
-  ]
+  "secrets": ["CLOUDFLARE_API_TOKEN", "FORGE_ADMIN_KEY"]
 }

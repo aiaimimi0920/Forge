@@ -10,7 +10,7 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 
 from .calibration import calibrate, inventory
 from .judge import evaluate
-from .sandbox import DEFAULT, cancelled
+from .sandbox import DEFAULT, cancelled, docker_env
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -39,6 +39,7 @@ def api(op, payload):
         json.dumps(payload).encode(),
         headers={
             "Content-Type": "application/json",
+            "User-Agent": "Forge-Runner/0.1",
             "Authorization": "Bearer " + os.environ["FORGE_KEY"],
         },
     )
@@ -98,9 +99,15 @@ def work(call, profiles, cache):
 
 def images():
     tags = json.loads(os.environ.get("FORGE_IMAGES", json.dumps({"standard": DEFAULT})))
+    env = docker_env()
     return {
         k: subprocess.check_output(
-            ["docker", "image", "inspect", "--format", "{{.Id}}", v], text=True
+            ["docker", "image", "inspect", "--format", "{{.Id}}", v],
+            text=True,
+            timeout=10,
+            stdin=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            env=env,
         ).strip()
         for k, v in tags.items()
     }

@@ -177,6 +177,7 @@ export function adapters(exec = promisify(execFile), files = filesystem) {
         HOME: process.env.HOME,
         CI: 'true',
         WRANGLER_SEND_METRICS: 'false',
+        WRANGLER_WRITE_LOGS: 'false',
         CLOUDFLARE_API_TOKEN: ctx.secret('CLOUDFLARE_API_TOKEN'),
         CLOUDFLARE_ACCOUNT_ID: c.accountId,
       },
@@ -191,6 +192,8 @@ export function adapters(exec = promisify(execFile), files = filesystem) {
       signal: ctx.signal,
       env: { HOME: process.env.HOME, PATH: process.env.PATH, CI: 'true' },
     });
+    // Never reuse a checkout's existing path for the admin secret or database export.
+    if (!isolated) await mkdir('.forge', { mode: 0o700 });
     const base = JSON.parse(await readFile('wrangler.jsonc', 'utf8'));
     Object.assign(base, {
       name: c.server.name,
@@ -218,7 +221,6 @@ export function adapters(exec = promisify(execFile), files = filesystem) {
     await guard(ctx, true);
     await wrangler(ctx, ['d1', 'migrations', 'apply', 'DB', '--remote', '--force']);
     const file = '.forge/deploy.json';
-    await mkdir('.forge', { recursive: true });
     await writeFile(file, JSON.stringify({ FORGE_ADMIN_KEY: ctx.secret('FORGE_ADMIN_KEY') }), {
       flag: 'wx',
       mode: 0o600,
@@ -242,23 +244,49 @@ export function adapters(exec = promisify(execFile), files = filesystem) {
   }
   async function snapshot(ctx) {
     const c = settings(ctx);
-    const sql = 'SELECT id,rev FROM records ORDER BY id LIMIT 10001';
-    const rows = (await cf(ctx, '/d1/database/' + c.database.id + '/query', { sql }))[0].results;
-    check(rows.length <= 10000);
-    return rows;
+    // Project only stable metadata and object keys, never credentials or payloads.
+    const sql = `SELECT id,kind,scope,created,rev,
+      CASE kind WHEN 'job' THEN json_extract(data,'$.source')
+        WHEN 'version' THEN json_extract(data,'$.hash')
+        WHEN 'shard' THEN json_extract(data,'$.index[0].ref')
+      END AS object_key FROM records ORDER BY id LIMIT 10001`;
+    const result = await cf(ctx, '/d1/database/' + c.database.id + '/query', { sql });
+    check(Array.isArray(result) && result.length === 1 && result[0]?.success === true);
+    const rows = result[0].results;
+    check(Array.isArray(rows) && rows.length <= 10000);
+    const records = new Map();
+    for (const { id, kind, scope, created, rev, object_key: ref } of rows) {
+      check([id, kind, scope].every((v) => typeof v === 'string' && v.length > 0) && !records.has(id));
+      check(Number.isSafeInteger(created) && created > 0 && Number.isSafeInteger(rev) && rev > 0);
+      check(
+        ['job', 'version', 'shard'].includes(kind)
+          ? typeof ref === 'string' && /^[a-f0-9]{64}$/.test(ref)
+          : ref === null,
+      );
+      records.set(id, { rev, identity: JSON.stringify([kind, scope, created, ref]) });
+    }
+    return records;
   }
   let saved, backup;
   async function preserve(ctx) {
     await guard(ctx);
     saved = await snapshot(ctx);
     const name = settings(ctx).bucket.id + '/backup/' + ctx.request.taskId + '.sql';
-    await wrangler(ctx, ['d1', 'export', 'DB', '--remote', '--skip-confirmation', '--output', 'backup.sql']);
-    const bytes = await readFile('backup.sql');
-    check(bytes.length > 0);
-    await wrangler(ctx, ['r2', 'object', 'put', name, '--remote', '--file', 'backup.sql']);
-    await wrangler(ctx, ['r2', 'object', 'get', name, '--remote', '--file', 'readback.sql']);
-    backup = hash(bytes) === hash(await readFile('readback.sql'));
-    check(backup);
+    const output = '.forge/backup.sql',
+      readback = '.forge/readback.sql';
+    try {
+      await wrangler(ctx, ['d1', 'export', 'DB', '--remote', '--skip-confirmation', '--output', output]);
+      const bytes = await readFile(output);
+      check(bytes.length > 0);
+      await guard(ctx);
+      await wrangler(ctx, ['r2', 'object', 'put', name, '--remote', '--file', output]);
+      await wrangler(ctx, ['r2', 'object', 'get', name, '--remote', '--file', readback]);
+      backup = hash(bytes) === hash(await readFile(readback));
+      check(backup);
+    } finally {
+      const removed = await Promise.allSettled([unlink(output), unlink(readback)]);
+      check(removed.every((r) => r.status === 'fulfilled' || r.reason?.code === 'ENOENT'));
+    }
   }
   const verify = async (ctx) => {
     const published = ctx.request.action !== 'verify';
@@ -278,11 +306,15 @@ export function adapters(exec = promisify(execFile), files = filesystem) {
     update: {
       steps: [build, { id: 'backup', run: preserve, probe }, release],
       async verify(ctx) {
-        const after = new Map((await snapshot(ctx)).map((r) => [r.id, r.rev]));
+        const after = await snapshot(ctx);
+        const preserved = [...saved].every(([id, row]) => {
+          const current = after.get(id);
+          return current?.identity === row.identity && current.rev >= row.rev;
+        });
         const result = await verify(ctx);
         result.checks.push(
           { id: 'backup-created', passed: backup },
-          { id: 'data-preserved', passed: saved.every((r) => after.get(r.id) >= r.rev) },
+          { id: 'data-preserved', passed: preserved },
         );
         return result;
       },

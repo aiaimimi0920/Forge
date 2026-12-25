@@ -4,6 +4,7 @@ import { readFileSync, existsSync, mkdirSync, copyFileSync } from 'node:fs';
 import * as native from 'node:fs/promises';
 import { resolve, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { DatabaseSync } from 'node:sqlite';
 import assert from 'node:assert/strict';
 import { adapters } from '../.sba/worker.mjs';
 const { executeApplication } = await import(
@@ -18,7 +19,10 @@ const memory = new Map();
 const files = root
   ? native
   : {
-      mkdir: async () => {},
+      mkdir: async (name, opts) => {
+        assert.equal(name, '.forge');
+        assert.deepEqual(opts, { mode: 0o700 });
+      },
       async writeFile(name, bytes, options) {
         if (options?.flag === 'wx') assert(!memory.has(name));
         if (name === '.forge/deploy.json') assert.equal(options.mode, 0o600);
@@ -29,7 +33,7 @@ const files = root
         return encoding ? memory.get(name).toString(encoding) : memory.get(name);
       },
       async unlink(name) {
-        assert(memory.delete(name));
+        if (!memory.delete(name)) throw Object.assign(new Error('missing'), { code: 'ENOENT' });
       },
     };
 const c = {
@@ -52,7 +56,17 @@ let live,
   backup,
   writes = 0,
   migrations = 0;
-const state = [{ id: crypto.randomUUID(), rev: 2 }];
+const sqlite = new DatabaseSync(':memory:');
+sqlite.exec(readFileSync('migrations/0001_core.sql', 'utf8'));
+const insert = sqlite.prepare('INSERT INTO records VALUES(?,?,?,?,?,?)');
+for (const [kind, data] of Object.entries({
+  job: { source: 'a'.repeat(64) },
+  version: { hash: 'b'.repeat(64) },
+  shard: { index: [{ ref: 'c'.repeat(64) }] },
+  identity: { digest: secrets.FORGE_ADMIN_KEY },
+}))
+  insert.run(crypto.randomUUID(), 'scope', kind, 2, JSON.stringify(data), Date.now());
+let expectedBackup;
 const prefix = 'https://api.cloudflare.com/client/v4/accounts/' + c.accountId;
 globalThis.fetch = async (url, opts) => {
   assert.equal(opts.redirect, 'error');
@@ -93,14 +107,22 @@ globalThis.fetch = async (url, opts) => {
     assert.equal(path, db + '/query');
     const { sql } = JSON.parse(opts.body);
     assert(sql.startsWith('SELECT '));
-    const rows = sql.includes('sqlite_master')
-      ? dirty
-        ? [{ name: 'existing' }]
-        : []
-      : afterLoss && live === next
-        ? []
-        : state;
-    result = [{ success: true, results: rows }];
+    if (sql.includes('sqlite_master'))
+      result = [{ success: true, results: dirty ? [{ name: 'existing' }] : [] }];
+    else {
+      const rows = sqlite.prepare(sql).all();
+      assert(!JSON.stringify(rows).includes(secrets.FORGE_ADMIN_KEY));
+      if (fault === 'duplicate') rows.push(rows[0]);
+      if (fault === 'malformed') rows[0].rev = '2';
+      if (fault === 'invalidRef') rows.find((r) => r.kind === 'shard').object_key = null;
+      if (live === next) {
+        if (fault === 'regression') rows[0].rev--;
+        if (fault === 'rescope') rows[0].scope = 'foreign';
+        if (fault === 'replace') rows.find((r) => r.kind === 'job').object_key = 'd'.repeat(64);
+      }
+      const empty = (afterLoss && live === next) || ['emptyTable', 'queryFailed'].includes(fault);
+      result = [{ success: fault !== 'queryFailed', results: empty ? [] : rows }];
+    }
   }
   return Response.json({ success: true, result });
 };
@@ -112,6 +134,7 @@ const command = async (file, args, opt) => {
     return;
   }
   assert.equal(file, process.execPath);
+  assert.equal(opt.env.WRANGLER_WRITE_LOGS, 'false');
   const settings = JSON.parse(await files.readFile('forge.sba.json', 'utf8'));
   assert.equal(settings.d1_databases[0].database_id, c.database.id);
   assert.equal(settings.r2_buckets[0].bucket_name, c.bucket.id);
@@ -122,11 +145,25 @@ const command = async (file, args, opt) => {
     if (fault === 'collision') live = '3'.repeat(40);
     return;
   }
-  if (cmd === 'd1' && op === 'export') await files.writeFile('backup.sql', 'synthetic SQL');
-  else if (cmd === 'r2' && sub === 'put') backup = [key, await files.readFile('backup.sql')];
-  else if (cmd === 'r2' && sub === 'get') {
-    assert.equal(key, backup[0]);
-    await files.writeFile('readback.sql', corrupt ? 'invalid' : backup[1]);
+  if (cmd === 'd1' && op === 'export') {
+    assert(args.includes('--remote') && sub === 'DB');
+    assert.equal(args[args.indexOf('--output') + 1], '.forge/backup.sql');
+    await files.writeFile('.forge/backup.sql', 'synthetic SQL');
+    if (fault === 'publicAfterExport') fault = 'public';
+  } else if (cmd === 'r2') {
+    assert.equal(op, 'object');
+    assert.equal(key, expectedBackup);
+    assert(args.includes('--remote'));
+    const path = args[args.indexOf('--file') + 1];
+    if (sub === 'put') {
+      assert.equal(path, '.forge/backup.sql');
+      backup = [key, await files.readFile(path)];
+    } else {
+      assert.equal(sub, 'get');
+      assert.equal(key, backup[0]);
+      assert.equal(path, '.forge/readback.sql');
+      await files.writeFile(path, corrupt ? 'invalid' : backup[1]);
+    }
   } else if (cmd === 'd1' && op === 'migrations') {
     assert(args.includes('--remote') && args.includes('--force'));
     migrations++;
@@ -161,7 +198,8 @@ async function run(action, n) {
     previous: null,
     configuration: c,
   };
-  if (action === 'update') request.previous = { sourceSha: revision, applicationVersion: '0.0.9' };
+  expectedBackup = c.bucket.id + '/backup/' + request.taskId + '.sql';
+  if (action === 'update') request.previous = { sourceSha: revision, applicationVersion: '0.0.10' };
   const result = await executeApplication({
     manifest,
     request,
@@ -169,7 +207,9 @@ async function run(action, n) {
     adapter: adapters(command, files),
     checkpoint: async () => {},
   });
-  assert(!(root ? existsSync('.forge/deploy.json') : memory.has('.forge/deploy.json')));
+  for (const path of ['.forge/deploy.json', '.forge/backup.sql', '.forge/readback.sql']) {
+    assert(!(root ? existsSync(path) : memory.has(path)), path);
+  }
   assert(Object.values(secrets).every((s) => !JSON.stringify(result).includes(s)));
   if (n === 2 || n === 5) assert.equal(result.status, 'succeeded', JSON.stringify(result.diagnostics));
   return result.status;
@@ -198,7 +238,17 @@ try {
   assert.equal(live, revision);
   assert.notEqual(await run('deploy', 3), 'succeeded');
   assert.equal(writes, 1);
-  for (fault of ['revision', 'secret', 'public', 'mismatch']) {
+  for (fault of [
+    'revision',
+    'secret',
+    'public',
+    'mismatch',
+    'queryFailed',
+    'duplicate',
+    'malformed',
+    'invalidRef',
+    'publicAfterExport',
+  ]) {
     assert.notEqual(await run('update', sample++), 'succeeded');
     assert.equal(backup, undefined);
   }
@@ -223,9 +273,19 @@ try {
   fault = 'secret';
   assert.notEqual(await run('deploy', sample++), 'succeeded');
   assert.equal(writes, 4);
+  afterLoss = false;
+  for (fault of ['regression', 'rescope', 'replace']) {
+    live = revision;
+    assert.notEqual(await run('update', sample++), 'succeeded', fault);
+    assert.equal(live, next);
+  }
+  live = revision;
+  fault = 'emptyTable';
+  assert.equal(await run('update', sample++), 'succeeded');
   console.log(
     'SpringBok SDK offline: deploy/update, nonempty DB, duplicate install, damaged backup, lost records and secret cleanup verified',
   );
 } finally {
+  sqlite.close();
   process.chdir(original);
 }

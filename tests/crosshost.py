@@ -24,7 +24,7 @@ from pathlib import Path
 
 from runner.__main__ import work
 from runner.calibration import inventory
-from runner.sandbox import DEFAULT
+from runner.sandbox import DEFAULT, docker_env
 from tests.continuity import SOURCE
 from tests.recovery import client, denied
 
@@ -64,7 +64,12 @@ def probe(*args):
     import subprocess
 
     return subprocess.check_output(
-        ["docker", *args], text=True, timeout=10, stdin=subprocess.DEVNULL, stderr=subprocess.PIPE
+        ["docker", *args],
+        text=True,
+        timeout=10,
+        stdin=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        env=docker_env(),
     ).strip()
 
 
@@ -274,8 +279,8 @@ def ssh_takeover(args, checked):
     engine = probe("info", "--format", "{{.ID}}")
     if not engine or args.expect_hostname.casefold() == socket.gethostname().casefold():
         raise ValueError("expected distinct hosts and Docker daemons")
-    functions = (encode, send, receive, probe, check_socket, drive, peer_rpc, linux_peer)
-    launcher = "\n".join(map(inspect.getsource, functions)) + "\nlinux_peer()"
+    helpers = (encode, send, receive, docker_env, probe, check_socket, drive, peer_rpc, linux_peer)
+    launcher = "\n".join(map(inspect.getsource, helpers)) + "\nlinux_peer()"
     cmd = [
         "ssh",
         "-T",

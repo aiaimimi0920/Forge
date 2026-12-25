@@ -12,6 +12,39 @@ DEFAULT = "rust:1.98.0-bookworm"
 cancelled = ContextVar("cancelled", default=None)
 
 
+def docker_env():
+    """Also sent standalone to the Linux peer, before importing the runner."""
+    import os
+    import re
+
+    allowed = (
+        "PATH",
+        "SYSTEMROOT",
+        "WINDIR",
+        "USERPROFILE",
+        "HOME",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "PROGRAMDATA",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+        "XDG_RUNTIME_DIR",
+        "XDG_CONFIG_HOME",
+        "DOCKER_CONFIG",
+        "DOCKER_CONTEXT",
+        "DOCKER_HOST",
+    )
+    env = {key: os.environ[key] for key in allowed if key in os.environ}
+    # Do not silently switch daemons or forward a URL containing credentials.
+    host = env.get("DOCKER_HOST")
+    if host and not re.fullmatch(r"npipe:////\./pipe/[\w.-]+|unix:///(?!/)[\w./ -]+", host):
+        raise ValueError("DOCKER_HOST must be a local Unix socket or named pipe")
+    return env
+
+
 class Failure(Exception):
     def __init__(self, status, reason=""):
         super().__init__(reason)
@@ -26,6 +59,7 @@ class Sandbox:
         self.name = "forge-" + uuid.uuid4().hex
         self.deadline = time.monotonic() + seconds + 8
         self.lines = queue.Queue(maxsize=4)
+        self.docker_env = docker_env()
         self.proc = subprocess.Popen(
             [
                 "docker",
@@ -65,6 +99,7 @@ class Sandbox:
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
+            env=self.docker_env,
         )
         threading.Thread(target=self._collect, daemon=True).start()
         try:
@@ -116,7 +151,12 @@ class Sandbox:
             self.proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             result = subprocess.run(
-                ["docker", "kill", self.name], capture_output=True, timeout=15, check=False
+                ["docker", "kill", self.name],
+                capture_output=True,
+                stdin=subprocess.DEVNULL,
+                timeout=15,
+                check=False,
+                env=self.docker_env,
             )
             if (
                 self.proc.wait(timeout=10)

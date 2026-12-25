@@ -98,10 +98,27 @@ const failures = {
   denied: [403, 'NAccount 授权已取消或被拒绝。'],
   identity: [401, '未能验证 NAccount 身份，请重新登录。'],
   access: [403, '没有可用的项目授权，请联系 Forge 管理员核对账号绑定。'],
+  limited: [429, '登录请求过于频繁，请稍后重试。'],
   service: [503, '登录服务暂时不可用，请稍后重试。'],
 };
 const failed = (reason) =>
   new Response(null, { status: 303, headers: { location: '/auth/failed/' + reason } });
+function finishCallback(response) {
+  response.headers.append('Set-Cookie', 'tx=' + flags + '0');
+  return response;
+}
+export function failedCallback(status) {
+  return finishCallback(failed(status === 429 ? 'limited' : 'service'));
+}
+export function loginFailurePage(path) {
+  const reason = path.slice('/auth/failed/'.length);
+  ensure(Object.hasOwn(failures, reason));
+  const [status, detail] = failures[reason];
+  return new Response(
+    `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>Forge 登录失败</title><h1>登录失败</h1><p>${detail}</p><a href="/">返回 Forge</a></html>`,
+    { status, headers: { 'Content-Type': 'text/html; charset=utf-8' } },
+  );
+}
 export async function auth(req, env, db, user) {
   const u = new URL(req.url);
   if (u.pathname === '/auth/session') {
@@ -149,15 +166,6 @@ export async function auth(req, env, db, user) {
     return new Response(null, { status: 204, headers: { 'Set-Cookie': 'forge=' + flags + '0' } });
   }
   ensure(req.method === 'GET');
-  if (u.pathname.startsWith('/auth/failed/')) {
-    const reason = u.pathname.slice('/auth/failed/'.length);
-    ensure(Object.hasOwn(failures, reason));
-    const [status, detail] = failures[reason];
-    return new Response(
-      `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>Forge 登录失败</title><h1>登录失败</h1><p>${detail}</p><a href="/">返回 Forge</a></html>`,
-      { status, headers: { 'Content-Type': 'text/html; charset=utf-8' } },
-    );
-  }
   const redirect_uri = env.FORGE_ORIGIN + '/auth/callback';
   if (u.pathname === '/auth/login') {
     const client_id = await loginClient(req, env, db);
@@ -215,8 +223,7 @@ export async function auth(req, env, db, user) {
       response = failed('service');
     }
   }
-  response.headers.append('Set-Cookie', 'tx=' + flags + '0');
-  return response;
+  return finishCallback(response);
 }
 async function callback(db, env, q, bind, client, redirect) {
   if (!bind || q.getAll('state').length !== 1 || !q.get('state')) return failed('transaction');
