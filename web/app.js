@@ -331,12 +331,17 @@ async function render() {
     };
   }
 }
+function clearProjectLink() {
+  if (new URLSearchParams(location.hash.slice(1)).has('project'))
+    history.replaceState(null, '', location.pathname + location.search);
+}
 async function refresh(selected = project()) {
   const current = ++loading;
   ++view;
   let [nextUser, nextProjects] = await Promise.all([api('me'), api('projects')]);
   if (current !== loading) return;
   const next = by(nextProjects, selected)?.id || nextUser.project || nextProjects.at(-1)?.id || '';
+  if (nextUser.role === 'guest' || !next) clearProjectLink();
   const grant = by(nextProjects, next)?.switchIdentity;
   if (grant) {
     await request('/auth/switch/' + grant, {});
@@ -347,6 +352,7 @@ async function refresh(selected = project()) {
   if (current !== loading) return;
   user = nextUser;
   admin = user.role === 'admin';
+  if (!admin && (page === 'nodes' || page === 'research')) page = 'home';
   author = admin || (user.project === next && user.role === 'author');
   participant = author || (user.project === next && ['agent', 'member'].includes(user.role));
   $('#user').textContent = user.name || '访客';
@@ -390,6 +396,7 @@ $('#auth').onclick = () =>
   safe(async () => {
     if (!user.name) return execute('login');
     await request('/auth/logout', {});
+    clearProjectLink();
     location.reload();
   });
 const theme = (light) => {

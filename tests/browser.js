@@ -6,7 +6,11 @@ const browser = await chromium.launch({
   headless: true,
 });
 try {
-  const page = await browser.newPage({ viewport: { width: 1440, height: 940 }, reducedMotion: 'reduce' });
+  const context = await browser.newContext({
+    viewport: { width: 1440, height: 940 },
+    reducedMotion: 'reduce',
+  });
+  const page = await context.newPage();
   const errors = [];
   page.on('pageerror', (e) => errors.push(e.message));
   page.setDefaultTimeout(8000);
@@ -28,6 +32,7 @@ try {
   await page.reload();
   await page.getByText('F008', { exact: true }).waitFor();
   assert.equal(await page.locator('#project').inputValue(), demo);
+  assert.equal(await page.evaluate(() => location.hash), '#project=' + demo);
   if (process.argv[2]) await page.screenshot({ path: process.argv[2] });
   await page.locator('nav [data-id="problems"]').click();
   await page.locator('[data-action="arena"]').first().click();
@@ -73,13 +78,26 @@ try {
     assert(!(await page.locator('dialog').isVisible()));
     await page.locator('#theme').click();
   }
+  const other = await context.newPage();
+  await other.goto('http://127.0.0.1:8791/#project=' + demo);
+  await other.locator('nav [data-id="nodes"]').click();
+  await other.locator('[data-action="audit"]').waitFor();
   await page.locator('#auth').click();
   await guest.waitFor({ state: 'attached' });
+  assert.equal(await page.evaluate(() => location.hash), '');
   assert.equal(await page.locator('#auth').textContent(), '登录');
   assert.equal(await page.locator('nav [data-id="nodes"]').count(), 0);
   assert.equal(await page.locator('#project option[value="' + demo + '"]').count(), 0);
+  await other.locator('#reload').click();
+  await other.locator('#user').filter({ hasText: '访客' }).waitFor();
+  assert.equal(await other.evaluate(() => location.hash), '');
+  assert.equal(await other.locator('h1').textContent(), '项目概览');
+  assert.equal(await other.locator('[data-action="audit"]').count(), 0);
+  assert.equal(await other.locator('#project option[value="' + demo + '"]').count(), 0);
   assert.deepEqual(errors, []);
-  console.log('browser: login, seasons, lineage, audit, 7 sections × 2 widths, dialog, theme, logout passed');
+  console.log(
+    'browser: login, seasons, lineage, audit, 7 sections × 2 widths, dialog, theme, two-tab logout passed',
+  );
 } finally {
   await browser.close();
 }

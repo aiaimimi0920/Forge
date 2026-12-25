@@ -48,12 +48,15 @@ async function open(origin, flag) {
       await page.locator('nav [data-id="' + entry + '"].active').waitFor();
     }
     stage = 'logout';
+    const linked = await page.evaluate(() => location.hash.startsWith('#project='));
     await page.locator('#auth').click();
     await page
       .locator('#user')
       .filter({ hasText: /^访客$/ })
       .waitFor({ state: 'attached' });
-    console.log('Forge guest view restored.');
+    if (await page.evaluate(() => new URLSearchParams(location.hash.slice(1)).has('project')))
+      throw Error('project fragment remained');
+    console.log(linked ? 'Forge guest view restored; project link cleared.' : 'Forge guest view restored.');
   } finally {
     await browser.close();
   }

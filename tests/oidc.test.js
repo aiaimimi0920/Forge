@@ -349,6 +349,56 @@ test('OIDC requires an active grant for the verified subject', async (t) => {
   assert.equal(f.sqlite.prepare('SELECT * FROM sessions').get(), undefined);
 });
 
+test('OIDC viewer stays in one private project and loses access on logout and revocation', async (t) => {
+  const subject = 'isolated-viewer';
+  const f = await fixture(t, { claims: { sub: subject }, info: { sub: subject } });
+  const project = f.db.create('project', 'root', { name: 'allowed', public: false });
+  const other = f.db.create('project', 'root', { name: 'restricted', public: false });
+  await f.db.save(project, other);
+  f.env.FORGE_ADMIN_KEY = crypto.randomUUID();
+  const admin = { Authorization: 'Bearer ' + f.env.FORGE_ADMIN_KEY };
+  const post = (path, headers, body = {}) =>
+    worker.fetch(
+      new Request(origin + path, {
+        method: 'POST',
+        headers: { Origin: origin, 'Content-Type': 'application/json', ...headers },
+        body: JSON.stringify(body),
+      }),
+      f.env,
+    );
+  const login = async () => {
+    const r = await (await f.start()).finish();
+    assert.equal(r.headers.get('location'), '/');
+    return { Cookie: r.headers.getSetCookie()[0].split(';')[0] };
+  };
+  const scope = { project: project.id };
+  const grant = await (
+    await post('/api/access', admin, { ...scope, name: 'viewer', subject, role: 'viewer' })
+  ).json();
+  assert.equal(grant.canRotate, false);
+  assert(!('subject' in grant || 'token' in grant));
+  const viewer = await login();
+  const me = await (await post('/api/me', viewer)).json();
+  assert.equal(me.id, grant.id);
+  assert.equal(me.role, 'viewer');
+  assert.deepEqual(await (await post('/api/projects', viewer)).json(), [project]);
+  assert.equal((await post('/api/workspace', viewer, scope)).status, 200);
+  assert.equal((await post('/api/workspace', viewer, { project: other.id })).status, 403);
+  assert.equal((await post('/api/audit', viewer, scope)).status, 403);
+  assert.equal((await post('/api/revoke', viewer, { id: grant.id })).status, 403);
+  const logout = await post('/auth/logout', viewer);
+  assert.equal(logout.status, 204);
+  assert.match(logout.headers.get('set-cookie'), /^forge=; .*Max-Age=0$/);
+  assert.equal((await post('/api/workspace', viewer, scope)).status, 403);
+  const renewed = await login();
+  assert.equal((await post('/api/workspace', renewed, scope)).status, 200);
+  assert.equal((await post('/api/revoke', admin, { id: grant.id })).status, 200);
+  assert.equal((await (await post('/api/me', renewed)).json()).role, 'guest');
+  assert.equal((await post('/api/workspace', renewed, scope)).status, 403);
+  await rejected(f, await (await f.start()).finish(), 'access', 403);
+  assert.equal(f.sqlite.prepare('SELECT * FROM sessions').get(), undefined);
+});
+
 for (const [marker, ttl] of [
   [{ amr: ['api_key'] }, 73],
   [{ tokenType: 'api_key' }, 290],

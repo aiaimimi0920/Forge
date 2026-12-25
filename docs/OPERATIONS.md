@@ -19,6 +19,8 @@
 
 匿名复验：绑定前执行 `node tests/managed-oidc.js <部署SHA> --unbound`，绑定后将 `--unbound` 换成已登记的公开客户端 ID。仅请求正式站，核对部署、登录开关、回调和 PKCE，模拟取消并检查一次性事务；不跟随授权跳转、不携带账户凭据，不能代替真人登录和项目权限验收。
 
+真人复验：从本站发起登录。真实回调进入 `/auth/failed/access` 时，核对已验证的 NAccount `sub` 和有效项目授权，不要按邮箱认领或重绑客户端。在独立私有空项目临时授予 `viewer`，重新登录后检查项目列表、管理入口和刷新，退出后确认访客态。再登录一次，由管理员撤销测试授权，刷新原标签并再次尝试登录；应恢复访客且新登录无权进入。管理员复核撤权记录，不记录授权码、Cookie 或个人标识。退出仅关闭 Forge 会话，其他标签在刷新时更新身份和项目链接。
+
 保留 Worker 配置的 `fetch_redirect_error` 和 `global_fetch_strictly_public`：前者支持 OIDC 请求拒绝重定向，后者让同 Zone 的身份服务经公网入口解析。`node --test tests/oidc-worker.test.js` 使用本机 workerd 和离线身份端点；Node.js 单独通过不能证明 Worker 的兼容开关正确。
 
 ## Runner
