@@ -5,6 +5,7 @@ import { exportJWK, generateKeyPair, SignJWT } from 'jose';
 import { resolve } from '../server/auth.js';
 import worker from '../server/index.js';
 import { setup } from './database.js';
+import { checkLogin } from './managed-oidc.js';
 
 const origin = 'https://forge.example.invalid',
   client = 'forge-fixture',
@@ -299,6 +300,34 @@ test('OIDC rejects invalid signatures, claims and identity mismatches', async (t
       assert.equal(f.sqlite.prepare('SELECT * FROM sessions').get(), undefined);
     });
   }
+});
+
+test('managed login probe stays anonymous and never contacts the authorization endpoint', async (t) => {
+  const sha = 'b'.repeat(40);
+  const f = await fixture(t, { metadata: { authorization_endpoint: issuer + '/oauth2/v1/authorize' } });
+  Object.assign(f.env, { FORGE_ORIGIN: 'https://forge.aiaimimi.com', FORGE_REVISION: sha });
+  const request = async (url, init) => {
+    assert.equal(new URL(url).origin, f.env.FORGE_ORIGIN);
+    assert.equal(init.redirect, 'manual');
+    if (new URL(url).pathname === '/health')
+      return Response.json(
+        { service: 'forge', ready: true, revision: sha, schema: 1 },
+        { headers: { 'Cache-Control': 'no-store' } },
+      );
+    return worker.fetch(new Request(url, init), f.env);
+  };
+  delete f.env.NACCOUNT_CLIENT_ID;
+  await checkLogin(sha, '--unbound', request);
+  f.env.NACCOUNT_CLIENT_ID = client;
+  await assert.rejects(checkLogin('a'.repeat(40), client, request), /deployment/);
+  await checkLogin(sha, client, request);
+  assert.deepEqual(
+    f.requests.map((r) => r.url),
+    [discovery],
+  );
+  assert.equal(f.sqlite.prepare('SELECT * FROM sessions').get(), undefined);
+  assert.equal(f.sqlite.prepare('SELECT * FROM transactions').get(), undefined);
+  await assert.rejects(checkLogin(sha, 'wrong-client', request), /login/);
 });
 
 test('production aliases cannot serve assets, login, health or authenticated APIs', async (t) => {
