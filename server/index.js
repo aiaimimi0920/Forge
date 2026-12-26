@@ -86,7 +86,16 @@ async function route(req, env) {
     data = await payload(req);
   db.audit(u, op);
   if (['claim', 'heartbeat', 'checkpoint', 'result', 'calibrate'].includes(op))
-    return Response.json(await runner(db, u, op, data, req.headers.get('X-Forge-Lease') === 'short'));
+    return Response.json(
+      await runner(
+        db,
+        u,
+        op,
+        data,
+        req.headers.get('X-Forge-Lease') === 'short',
+        req.headers.get('X-Forge-Link') === 'recovering',
+      ),
+    );
   ensure(u.role !== 'runner');
   if (op === 'naccount') return Response.json(await bindClient(req, env, db, u, data));
   if (op === 'naccountadmin') return Response.json(await configureAdmin(req, env, db, u, data));

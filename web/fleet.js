@@ -33,7 +33,11 @@ export function nodeTable(w, projects) {
         const shares = n.sharedProjects || [];
         return [
           esc(n.name),
-          (status[n.status] || '未知') + (n.busy && n.paused ? ' · 停领中' : ''),
+          (status[n.status] || '未知') +
+            (n.busy && n.paused ? ' · 停领中' : '') +
+            (n.inventory?.recovering && n.status === 'idle'
+              ? '<br><small>通信恢复中 · 短用例优先</small>'
+              : ''),
           activity(n),
           history(n.recent),
           esc(n.languages.join(' / ')) + '<br><small>' + esc(n.memoryMB) + ' MB</small>',

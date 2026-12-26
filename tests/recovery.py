@@ -13,7 +13,7 @@ from examples.extra import pack
 from runner.__main__ import NoRedirect, images, work
 
 
-def client(token, *, short_lease=False):
+def client(token, *, short_lease=False, recovering=False):
     def send(op, data=None, **kwargs):
         req = Request(
             "http://127.0.0.1:8791/api/" + op,
@@ -22,6 +22,7 @@ def client(token, *, short_lease=False):
                 "Authorization": "Bearer " + token,
                 "Content-Type": "application/json",
                 **({"X-Forge-Lease": "short"} if short_lease and op == "claim" else {}),
+                **({"X-Forge-Link": "recovering"} if recovering and op == "claim" else {}),
             },
         )
         with build_opener(ProxyHandler({}), NoRedirect()).open(req, timeout=30) as r:

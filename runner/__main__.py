@@ -1,6 +1,7 @@
 import argparse
 import json
 import os
+import select
 import ssl
 import subprocess
 import threading
@@ -44,7 +45,67 @@ class LanHTTPS(HTTPSHandler):
         return self.do_open(self.connect, req)
 
 
-def api(op, payload, *, short_lease=False):
+class LanSession:
+    """One idle TLS socket. A concurrent heartbeat never waits for a checkpoint."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.idle = None
+        self.recovering_until = 0
+
+    def take(self):
+        with self.lock:
+            idle, self.idle = self.idle, None
+            return idle
+
+    def close(self):
+        idle = self.take()
+        if idle:
+            idle[2].close()
+
+    def acquire(self, host, timeout):
+        idle = self.take()
+        if idle:
+            origin, saved, conn = idle
+            try:
+                if (
+                    origin == host
+                    and time.monotonic() - saved < 25
+                    and conn.sock
+                    and not select.select([conn.sock], [], [], 0)[0]
+                ):
+                    conn.sock.settimeout(timeout)
+                    conn.timeout = timeout
+                    return conn
+            except (OSError, ValueError):
+                # The peer closed an idle socket. No request has been sent.
+                pass
+            conn.close()
+        return LanHTTPS.connect(host, timeout=timeout)
+
+    def send(self, req, timeout):
+        conn = self.acquire(req.host, timeout)
+        try:
+            conn.request(
+                req.get_method(), req.selector, body=req.data, headers=dict(req.header_items())
+            )
+            with conn.getresponse() as response:
+                if response.status != 200:
+                    raise HTTPError(req.full_url, response.status, "Runner HTTP error", {}, None)
+                result = json.loads(response.read())
+                reusable = not response.will_close and conn.sock is not None
+            if reusable:
+                with self.lock:
+                    if self.idle is None:
+                        self.idle = (req.host, time.monotonic(), conn)
+                        conn = None
+            return result
+        finally:
+            if conn is not None:
+                conn.close()
+
+
+def api(op, payload, *, short_lease=False, session=None):
     url = os.environ.get("FORGE_URL", "http://127.0.0.1:8791")
     if url == "production":
         url = "https://forge.aiaimimi.com"
@@ -73,6 +134,11 @@ def api(op, payload, *, short_lease=False):
         },
     )
     timeout = 12 if short_lease and op == "heartbeat" else 25
+    if short_lease and session is not None:
+        if op == "claim" and time.monotonic() < session.recovering_until:
+            req.add_header("X-Forge-Link", "recovering")
+        if u.scheme == "https":
+            return session.send(req, timeout)
     handlers = [ProxyHandler({}), NoRedirect()]
     if short_lease and u.scheme == "https":
         handlers.append(LanHTTPS())

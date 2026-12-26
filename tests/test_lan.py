@@ -6,14 +6,111 @@ import threading
 import unittest
 from contextlib import redirect_stdout
 from http.client import IncompleteRead
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 from urllib.error import HTTPError, URLError
 
-from runner.__main__ import LanHTTPS, work
+from runner.__main__ import LanHTTPS, LanSession, work
 from runner.lan import Engine, ServiceFailure, invoke, read_key, serve
 from runner.sandbox import cancelled, docker_env
 
 IMAGE = "sha256:" + "a" * 64
+
+
+def connection(status=200):
+    conn = MagicMock()
+    response = conn.getresponse.return_value.__enter__.return_value
+    response.status = status
+    response.will_close = False
+    response.read.return_value = b"null"
+    return conn
+
+
+@patch.dict(os.environ, FORGE_KEY="fixture", FORGE_URL="https://example.invalid")
+@patch("runner.__main__.select.select", return_value=([], [], []))
+@patch("runner.__main__.HTTPSConnection")
+class SessionTests(unittest.TestCase):
+    def setUp(self):
+        self.session = LanSession()
+        self.addCleanup(self.session.close)
+
+    def send(self, op):
+        return invoke(op, {}, session=self.session)
+
+    def test_reuse_and_timeout_reset(self, factory, ready):
+        conn = factory.return_value = connection()
+        for op in ("claim", "heartbeat", "result"):
+            self.assertIsNone(self.send(op))
+        self.session.close()
+        factory.assert_called_once()
+        conn.close.assert_called_once()
+        self.assertEqual(conn.sock.settimeout.call_args_list, [call(25), call(12), call(25)])
+        self.assertEqual(
+            [c.args[1] for c in conn.request.call_args_list],
+            ["/api/claim", "/api/heartbeat", "/api/result"],
+        )
+        for c in conn.request.call_args_list:
+            self.assertEqual(c.kwargs["headers"]["Authorization"], "Bearer fixture")
+
+    def test_discard_stale_changed_and_closing_connections(self, factory, ready):
+        sockets = [connection() for _ in range(5)]
+        factory.side_effect = sockets
+        with patch("runner.__main__.time.monotonic", return_value=1) as clock:
+            self.send("claim")
+            clock.return_value += 25
+            self.send("claim")
+            os.environ["FORGE_URL"] = "https://other.invalid"
+            self.send("claim")
+            ready.return_value = ([sockets[2].sock], [], [])
+            sockets[3].getresponse.return_value.__enter__.return_value.will_close = True
+            self.send("claim")
+            self.send("claim")
+        self.session.close()
+        for conn in sockets:
+            conn.close.assert_called_once()
+            conn.request.assert_called_once()
+
+    def test_overlapping_checkpoint_and_heartbeat(self, factory, ready):
+        checkpoint, heartbeat = connection(), connection()
+        factory.side_effect = [checkpoint, heartbeat]
+        checkpoint.request.side_effect = lambda *a, **k: self.send("heartbeat")
+        self.send("checkpoint")
+        self.send("result")
+        checkpoint.close.assert_called_once()
+        self.assertEqual(
+            [c.args[1] for c in heartbeat.request.call_args_list], ["/api/heartbeat", "/api/result"]
+        )
+
+    def test_failure_no_replay_and_recovery_window(self, factory, ready):
+        failed, ok = connection(), connection()
+        factory.side_effect = [failed, ok]
+        with patch("runner.__main__.time.monotonic", return_value=1) as clock:
+            self.send("claim")
+            failed.getresponse.side_effect = IncompleteRead(b"private")
+            with self.assertRaises(ServiceFailure):
+                self.send("result")
+            self.assertEqual(failed.request.call_count, 2)
+            failed.close.assert_called_once()
+            ok.request.assert_not_called()
+            self.send("claim")
+            self.assertEqual(ok.request.call_args.kwargs["headers"]["X-forge-link"], "recovering")
+            self.send("heartbeat")
+            self.assertNotIn("X-forge-link", ok.request.call_args.kwargs["headers"])
+            clock.return_value += 300
+            self.assertEqual(self.session.recovering_until, clock.return_value)
+            last = connection()
+            factory.side_effect = [last]
+            self.send("claim")
+            self.assertNotIn("X-forge-link", last.request.call_args.kwargs["headers"])
+
+    def test_no_redirect_or_replay_and_only_transient_link_hint(self, factory, ready):
+        for code in (302, 401, 409, 429, 503):
+            conn = factory.return_value = connection(code)
+            with self.assertRaises(ServiceFailure) as error:
+                self.send("heartbeat")
+            self.assertEqual(error.exception.code, code)
+            self.assertEqual(bool(self.session.recovering_until), code == 503)
+            conn.request.assert_called_once()
+            conn.close.assert_called_once()
 
 
 class LanTests(unittest.TestCase):

@@ -102,7 +102,37 @@ const checkpoint = token.extend({
   cpu: counter,
   memory: counter,
 });
-export async function runner(db, u, op, input, shortLease = false) {
+// A hint only: use a bounded history of this submitter's matching tests, never
+// return another submission's timings or let them change the score or limits.
+async function quickCase(db, job, now) {
+  if (job.total < 2) return undefined;
+  const rows = await db
+    .sql(
+      `WITH recent AS (
+       SELECT data,created,id FROM records WHERE kind='job' AND scope=? ORDER BY created DESC,id DESC LIMIT 20
+     ), previous AS (
+       SELECT data FROM recent WHERE json_extract(data,'$.state')='done'
+         AND json_extract(data,'$.version')=? AND json_extract(data,'$.stage')=?
+         AND json_extract(data,'$.owner')=? AND json_extract(data,'$.language')=?
+       ORDER BY created DESC,id DESC LIMIT 1
+     ) SELECT CAST(p.key AS INTEGER) AS idx FROM previous, json_each(previous.data,'$.parts') p
+       WHERE json_extract(p.value,'$.status')='ok'
+         AND coalesce(json_extract(p.value,'$.turnaroundMs'),json_extract(p.value,'$.ms')) BETWEEN 0 AND 10000
+       ORDER BY idx`,
+      job.scope,
+      job.version,
+      job.stage,
+      job.owner,
+      job.language,
+    )
+    .all();
+  return rows.results.find(
+    ({ idx }) => idx >= 0 && idx < job.total && !job.attempts[idx] && !job.parts[idx] && !live(job, idx, now),
+  )?.idx;
+}
+
+export async function runner(db, u, op, input, shortLease = false, linkRecovering = false) {
+  const recovering = shortLease && u.location === 'local' && linkRecovering;
   // Only immutable blobs survive a rolled-back write, never the queue or lease state.
   const blobs = new Map();
   const read = (hash) => {
@@ -113,7 +143,7 @@ export async function runner(db, u, op, input, shortLease = false) {
   const putReport = (value) => (detail ??= db.put(value));
   for (let n = 0; ; n++) {
     try {
-      return await execute(db, u, op, input, { shortLease, read, putReport });
+      return await execute(db, u, op, input, { shortLease, recovering, read, putReport });
     } catch (e) {
       if (n >= 3 || e.status !== 409 || e.message !== '状态已更新，请重新读取') throw e;
       // Never re-authorize a stale claim after a rotation, pause or share withdrawal.
@@ -121,7 +151,7 @@ export async function runner(db, u, op, input, shortLease = false) {
     }
   }
 }
-async function execute(db, u, op, input, { shortLease, read, putReport }) {
+async function execute(db, u, op, input, { shortLease, recovering, read, putReport }) {
   ensure(u.role === 'runner');
   const now = Date.now();
   if (op === 'calibrate') {
@@ -159,7 +189,7 @@ async function execute(db, u, op, input, { shortLease, read, putReport }) {
         .all()
     ).results.map(db.decode);
     const rosters = new Map();
-    const hasAlternative = async (job, location) => {
+    const hasAlternative = async (job, location, healthyOnly = false) => {
       if (!rosters.has(job.scope)) rosters.set(job.scope, await fleet(db, job.scope, now));
       return rosters
         .get(job.scope)
@@ -170,10 +200,16 @@ async function execute(db, u, op, input, { shortLease, read, putReport }) {
             (!location || n.location === location) &&
             compatible(job, n) &&
             n.inventory &&
+            (!healthyOnly || !n.inventory.recovering) &&
             matchingProfile(job.requirements, n.inventory),
         );
     };
-    const here = { ...u, seen: now, environment: hello.environment, inventory: hello };
+    const here = {
+      ...u,
+      seen: now,
+      environment: hello.environment,
+      inventory: recovering ? { ...hello, recovering: true } : hello,
+    };
     const busy = (n) =>
       jobs.some((j) => Object.values(j.leases).some((l) => l.until > now && l.runner === n.id));
     if (busy(u)) return null;
@@ -184,8 +220,26 @@ async function execute(db, u, op, input, { shortLease, read, putReport }) {
           ? { preferCloud: 'cloud', preferLocal: 'local' }[j.requirements.policy]
           : null;
       if (preferred && preferred !== u.location && (await hasAlternative(j, preferred))) continue;
-      const index = Array.from({ length: j.total }, (_, i) => i).find((i) => !j.parts[i] && !live(j, i, now));
+      let index = Array.from({ length: j.total }, (_, i) => i).find((i) => !j.parts[i] && !live(j, i, now));
       if (index === undefined) continue;
+      const r = j.requirements;
+      if (
+        recovering &&
+        !j.attempts[index] &&
+        r.timeMs > shortSeconds * 1000 &&
+        !r.node &&
+        r.policy !== 'benchmark' &&
+        r.type !== 'benchmark'
+      ) {
+        // When the healthy slots are already occupied, one successful case is
+        // enough of a link check. Don't serialize every quick case ahead of a long one.
+        const canYield = now - j.created < 12000 && (await hasAlternative(j, preferred, true));
+        if (canYield || !Object.values(j.parts).some((part) => part.runner === u.id)) {
+          const quick = await quickCase(db, j, now);
+          if (quick !== undefined) index = quick;
+          else if (canYield) continue;
+        }
+      }
       if ((j.attempts[index] || 0) >= 3) {
         j.state = 'failed';
         j.failure = 'infra';
@@ -230,7 +284,7 @@ async function execute(db, u, op, input, { shortLease, read, putReport }) {
         stage: j.stage,
       };
     }
-    if (!u.seen || now - u.seen > 15000) await db.save(here);
+    if (!u.seen || now - u.seen > 15000 || !!u.inventory?.recovering !== recovering) await db.save(here);
     return null;
   }
   const a = (op === 'result' ? token.extend({ report }) : op === 'checkpoint' ? checkpoint : token).parse(

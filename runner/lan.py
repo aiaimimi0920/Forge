@@ -10,12 +10,14 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 from contextlib import contextmanager
+from functools import partial
 from http.client import HTTPException
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 
-from .__main__ import api, work
+from .__main__ import LanSession, api, work
 from .judge import evaluate
 from .sandbox import docker_command, docker_env
 
@@ -141,15 +143,26 @@ class ServiceFailure(OSError):
         super().__init__(op, self.reason)
 
 
-def invoke(op, data):
+def invoke(op, data, *, session=None):
     try:
-        return api(op, data, short_lease=True)
+        return api(op, data, short_lease=True, session=session)
     except (OSError, HTTPException, json.JSONDecodeError, UnicodeDecodeError) as exc:
         # Never include a URL, response body, credential or guest content in service logs.
-        raise ServiceFailure(op, exc) from None
+        failure = ServiceFailure(op, exc)
+        if session is not None and (failure.code is None or failure.code >= 500):
+            session.recovering_until = time.monotonic() + 300
+        raise failure from None
 
 
 def serve(engine, stopped):
+    session = LanSession()
+    try:
+        return _serve(engine, stopped, partial(invoke, session=session))
+    finally:
+        session.close()
+
+
+def _serve(engine, stopped, call):
     cache = {}
     backoff = 1
     idle = 9
@@ -163,7 +176,7 @@ def serve(engine, stopped):
                     if stopped.is_set():
                         break
                     phase = "sandbox"
-                    worked = work(invoke, {"standard": engine.image}, cache)
+                    worked = work(call, {"standard": engine.image}, cache)
                     backoff = 1
                     if worked:
                         idle = 2

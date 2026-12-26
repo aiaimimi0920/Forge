@@ -41,8 +41,18 @@ export async function prepareBrowser(t, context) {
   await db.save(
     db.create('identity', rows.find((r) => r.kind === 'project').id, {
       name: 'Fixture runner',
+      seen: Date.now(),
+      inventory: { recovering: true },
       role: 'runner',
       location: 'local',
+      trusted: true,
+      languages: ['python'],
+      memoryMB: 512,
+    }),
+    db.create('identity', rows.find((r) => r.kind === 'project').id, {
+      name: 'Offline runner',
+      role: 'runner',
+      location: 'cloud',
       trusted: true,
       languages: ['python'],
       memoryMB: 512,

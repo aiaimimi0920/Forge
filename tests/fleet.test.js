@@ -30,7 +30,7 @@ async function fixture(t) {
     return key;
   };
   db.read = async (id) => structuredClone(blobs.get(id));
-  const add = async (project, policy = 'local', count = 1) => {
+  const add = async (project, policy = 'local', count = 1, timeMs = 3000) => {
     const d = await arenaApi(db, admin, 'draft', {
       project: project.id,
       problem: {
@@ -38,6 +38,7 @@ async function fixture(t) {
         code: 'Test',
         statement: 'square',
         type: 'standard',
+        timeMs,
         policy,
         ...(policy === 'dedicated' ? { node: node.id } : {}),
         cases: Array.from({ length: count }, (_, i) => ({
@@ -71,10 +72,116 @@ async function pool(db, node, size) {
   await db.save(...peers);
   return [node, ...peers].map(
     (n) =>
-      async (op = 'claim', input = hello, fast = false) =>
-        runner(db, await db.get('identity', n.id), op, input, fast),
+      async (op = 'claim', input = hello, fast = false, recovering = false) =>
+        runner(db, await db.get('identity', n.id), op, input, fast, recovering),
   );
 }
+
+test('recovering LAN runner prefers fresh quick cases, never bypasses retries or the attempt cap', async (t) => {
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const { db, node, home, add } = await fixture(t);
+  const [first, second] = await pool(db, node, 2);
+  const previous = await add(home, 'local', 4, 155000);
+  for (let i = 0; i < 4; i++) {
+    const task = await first();
+    now += i < 2 ? 60000 : 1000;
+    await first('result', { ...ticket(task), report });
+  }
+  const job = await arenaApi(db, admin, 'submit', {
+    arena: previous.arena,
+    language: 'python',
+    files: { 'main.py': 'print(9)' },
+  });
+  const recovering = () => first('claim', hello, true, true);
+  const quick = await recovering();
+  assert.equal(quick.index, 2);
+  assert.equal(quick.leaseSeconds, 45);
+  assert.equal(await recovering(), null);
+  const normal = await second();
+  assert.equal(normal.index, 0);
+  await first('result', { ...ticket(quick), report });
+  // The other slot is busy. After one successful probe, don't hold up the long case.
+  const followup = await recovering();
+  assert.equal(followup.index, 1);
+  await first('result', { ...ticket(followup), report });
+  await second('result', { ...ticket(normal), report: { ...report, status: 'infra' } });
+  for (let attempt = 2; attempt <= 3; attempt++) {
+    const retry = await recovering();
+    assert.equal(retry.index, 0);
+    now += 57000;
+  }
+  assert.equal(await recovering(), null);
+  assert.equal((await db.get('job', job.id)).failure, 'infra');
+});
+
+test('only idle healthy alternatives get a bounded head start; the link hint clears immediately', async (t) => {
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const { db, node, home, add } = await fixture(t);
+  const [first, peer] = await pool(db, node, 2);
+  const recovering = () => first('claim', hello, true, true);
+  const hint = async () => (await fleet(db, home.id)).find((n) => n.id === node.id).inventory.recovering;
+  await peer();
+  await recovering();
+  assert.equal(await hint(), true);
+  await first('claim', hello, true);
+  assert.equal(await hint(), undefined);
+  const job = await add(home, 'local', 1, 155000);
+  assert.equal(await recovering(), null);
+  now += 11999;
+  assert.equal(await recovering(), null);
+  now++;
+  const fallback = await recovering();
+  assert.equal(fallback.job, job.id);
+  await first('result', { ...ticket(fallback), report });
+  const pinned = await add(home, 'dedicated', 1, 155000);
+  const own = await recovering();
+  assert.equal(own.job, pinned.id);
+  await first('result', { ...ticket(own), report });
+  await peer('claim', hello, true, true);
+  const last = await add(home, 'local', 2, 155000);
+  assert.equal((await recovering()).job, last.id);
+  assert.equal((await peer('claim', hello, true, true)).index, 1);
+});
+
+test('historic hints do not cross owner, project, stage, language or version', async (t) => {
+  const { db, node, home, other, add } = await fixture(t);
+  const [first] = await pool(db, node, 2);
+  const job = await add(home, 'local', 2, 155000);
+  for (const change of [
+    { owner: 'different' },
+    { scope: other.id },
+    { stage: 'dev' },
+    { language: 'cpp' },
+    { version: 'different' },
+  ]) {
+    const previous = db.create('job', change.scope || home.id, {
+      version: job.version,
+      stage: job.stage,
+      owner: job.owner,
+      language: job.language,
+      state: 'done',
+      parts: { 1: report },
+      ...change,
+    });
+    await db.save(previous);
+  }
+  assert.equal((await first('claim', hello, true, true)).index, 0);
+});
+
+test('a link hint alone cannot enable LAN behavior on a legacy or cloud runner', async (t) => {
+  const { db, node, home } = await fixture(t);
+  const [first] = await pool(db, node, 2);
+  await first('claim', hello, false, true);
+  const legacy = await db.get('identity', node.id);
+  assert.equal(legacy.inventory.recovering, undefined);
+  legacy.location = 'cloud';
+  legacy.seen = 0;
+  await db.save(legacy);
+  await first('claim', hello, true, true);
+  assert.equal((await fleet(db, home.id)).find((n) => n.id === node.id).inventory.recovering, undefined);
+});
 
 test('four simultaneous runners drain 24 cases without client retries or duplicated work', async (t) => {
   const { db, node, home, add } = await fixture(t);
