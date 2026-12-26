@@ -78,6 +78,10 @@ dialog:has(.author) #issue:not(:empty) {
 .case-row button {
   padding: 6px;
 }
+.case-row > .bad {
+  grid-column: 1 / -1;
+  font-size: 13px;
+}
 .preview {
   margin: 14px 0 22px;
 }

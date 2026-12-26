@@ -5,12 +5,18 @@ import { problem, files } from '../server/schema.js';
 import { digest } from '../server/db.js';
 import { assemble } from './project.js';
 import { partition } from '../web/draft.js';
+import { verifyCommand, usage } from './verify.js';
 const [op, arg, dest] = process.argv.slice(2);
 async function main() {
   if (!op || op === 'help') {
     console.log(
       'forge <操作> [输入.json | -] [输出路径]  ·  validate / shard / draft / publish / project / projects / workspace / arena / problem / submit / job / lineage / source / cancel / board / research / tick / final / archive / export / access / naccount / naccountadmin',
     );
+    console.log(usage);
+    return;
+  }
+  if (op === 'verify') {
+    console.log(verifyCommand(process.argv.slice(3)));
     return;
   }
   if (['pack', 'solution'].includes(op)) {

@@ -4,6 +4,14 @@ import { report, key, label, ident } from './schema.js';
 import { z } from 'zod';
 import { materialize } from './datasets.js';
 import { fleet, scopes } from './fleet.js';
+import {
+  verificationCase,
+  recordVerification,
+  failVerification,
+  nextVerificationIndex,
+  runningPoints,
+  testingWrong,
+} from './verification-run.js';
 export function casesFor(p, stage) {
   return p.cases.filter((c) =>
     ({ dev: ['sample', 'dev'], official: ['official'], final: ['final', 'general'] })[stage].includes(c.tier),
@@ -44,7 +52,9 @@ export function compatible(job, node) {
     node.role === 'runner' &&
     !node.paused &&
     scopes(node).includes(job.scope) &&
-    node.languages.includes(job.language) &&
+    node.languages.includes(
+      job.kind === 'verification' && testingWrong(job) ? job.wrongLanguage : job.language,
+    ) &&
     node.types.includes(r.type) &&
     node.profiles.includes(r.profile) &&
     node.memoryMB >= r.memoryMB &&
@@ -183,7 +193,11 @@ async function execute(db, u, op, input, { shortLease, recovering, read, putRepo
     const jobs = (
       await db
         .sql(
-          "SELECT * FROM records WHERE scope IN (SELECT value FROM json_each(?)) AND kind='job' AND json_extract(data,'$.state') IN ('queued','running') ORDER BY created,id",
+          `WITH projects AS (SELECT value FROM json_each(?))
+           SELECT * FROM records WHERE scope IN projects AND kind='job' AND json_extract(data,'$.state') IN ('queued','running')
+           UNION ALL
+           SELECT * FROM records WHERE scope IN projects AND kind='verification' AND json_extract(data,'$.state') IN ('queued','running')
+           ORDER BY created,id`,
           JSON.stringify(scopes(u)),
         )
         .all()
@@ -213,14 +227,21 @@ async function execute(db, u, op, input, { shortLease, recovering, read, putRepo
     const busy = (n) =>
       jobs.some((j) => Object.values(j.leases).some((l) => l.until > now && l.runner === n.id));
     if (busy(u)) return null;
+    // Keep FIFO for the first slot; additional verification slots yield to
+    // eligible contest work instead of monopolizing a small local fleet.
+    const extra = (j) => Number(j.kind === 'verification' && runningPoints(j, now) > 0);
+    jobs.sort((a, b) => extra(a) - extra(b));
     for (const j of jobs) {
+      const verifying = j.kind === 'verification';
       if (!compatible(j, u) || !matchingProfile(j.requirements, hello)) continue;
       const preferred =
         now - j.created < 30000
           ? { preferCloud: 'cloud', preferLocal: 'local' }[j.requirements.policy]
           : null;
       if (preferred && preferred !== u.location && (await hasAlternative(j, preferred))) continue;
-      let index = Array.from({ length: j.total }, (_, i) => i).find((i) => !j.parts[i] && !live(j, i, now));
+      let index = verifying
+        ? nextVerificationIndex(j, now)
+        : Array.from({ length: j.total }, (_, i) => i).find((i) => !j.parts[i] && !live(j, i, now));
       if (index === undefined) continue;
       const r = j.requirements;
       if (
@@ -241,9 +262,12 @@ async function execute(db, u, op, input, { shortLease, recovering, read, putRepo
         }
       }
       if ((j.attempts[index] || 0) >= 3) {
-        j.state = 'failed';
-        j.failure = 'infra';
-        j.leases = {};
+        if (verifying) failVerification(j, index, 'infra');
+        else {
+          j.state = 'failed';
+          j.failure = 'infra';
+          j.leases = {};
+        }
         await db.save(j);
         continue;
       }
@@ -251,9 +275,13 @@ async function execute(db, u, op, input, { shortLease, recovering, read, putRepo
       const previous = j.leases[index];
       if (previous?.runner === u.id && now - previous.until < 12000 && (await hasAlternative(j, preferred)))
         continue;
-      const v = await db.get('version', j.version),
-        [p, source] = await Promise.all([read(v.hash), read(j.source)]);
-      const test = await materialize(db, casesFor(p, j.stage)[index]);
+      const v = verifying ? j : await db.get('version', j.version),
+        sourceHash = verifying && index >= j.tiers.length ? j.wrong : j.source,
+        [p, source] = await Promise.all([read(v.hash), read(sourceHash)]);
+      const test = await materialize(
+        db,
+        verifying ? verificationCase(p, index) : casesFor(p, j.stage)[index],
+      );
       const resume = j.checks?.[index] ? await db.read(j.checks[index].hash) : undefined;
       const { cases, shards, ...problem } = p;
       const started = Date.now();
@@ -280,7 +308,7 @@ async function execute(db, u, op, input, { shortLease, recovering, read, putRepo
         test,
         resume,
         source,
-        sourceHash: j.source,
+        sourceHash,
         stage: j.stage,
       };
     }
@@ -290,7 +318,11 @@ async function execute(db, u, op, input, { shortLease, recovering, read, putRepo
   const a = (op === 'result' ? token.extend({ report }) : op === 'checkpoint' ? checkpoint : token).parse(
     input,
   );
-  const j = await db.get('job', a.job),
+  const work = await db
+    .sql("SELECT * FROM records WHERE id=? AND kind IN ('job','verification')", a.job)
+    .first();
+  ensure(work, '记录不存在', 404);
+  const j = db.decode(work),
     lease = j.leases[a.index];
   ensure(
     active(j) &&
@@ -332,6 +364,12 @@ async function execute(db, u, op, input, { shortLease, recovering, read, putRepo
     j.leases[a.index] = { runner: u.id, until: now };
     await db.save(j);
     return { retry: true };
+  }
+  if (j.kind === 'verification') {
+    recordVerification(j, a.index, r);
+    ensure(lease.until > Date.now(), '租约已失效', 409);
+    await db.save(j);
+    return { state: j.state };
   }
   if (r.status === 'ok' && j.requirements.steps > 1)
     ensure(monotone(r) && r.ms <= j.requirements.timeMs, '用例计量无效', 422);

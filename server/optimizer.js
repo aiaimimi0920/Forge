@@ -93,7 +93,8 @@ export function select(space, strategy, history, random = Math.random) {
   return chosen;
 }
 export function analyze(history, space) {
-  const best = history.reduce((a, h) => (!a || a.value < h.value ? h : a), null);
+  // Failed trials still consume patience, but can never seed a final evaluation.
+  const best = history.reduce((a, h) => (h.scores && (!a || a.value < h.value) ? h : a), null);
   const sensitivity = {};
   for (const [k, vs] of Object.entries(space))
     sensitivity[k] = vs.map((value) => {
@@ -108,6 +109,6 @@ export function analyze(history, space) {
     best,
     sensitivity,
     regressed: history.length > 1 && history.at(-1).value < history.at(-2).value,
-    stale: best ? history.length - 1 - history.indexOf(best) : 0,
+    stale: best ? history.length - 1 - history.indexOf(best) : Math.max(0, history.length - 1),
   };
 }

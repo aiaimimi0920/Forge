@@ -5,7 +5,7 @@ export async function throttle(db, req, op, sessionLookup) {
   const isAuth = op.startsWith('/auth/');
   const credential = req.headers.get('authorization');
   const ip = req.headers.get('cf-connecting-ip') || 'local';
-  const isHeavy = ['draft', 'shard', 'submit', 'proposal', 'access', 'rotate'].includes(op);
+  const isHeavy = ['draft', 'shard', 'submit', 'verifydraft', 'proposal', 'access', 'rotate'].includes(op);
   const principal = await digest(JSON.stringify([ip, isAuth ? 'auth' : isHeavy ? 'write' : 'api']));
   const window = Math.floor(Date.now() / 60000);
   const limit = isAuth ? 30 : isHeavy ? 120 : credential ? 1800 : 600;

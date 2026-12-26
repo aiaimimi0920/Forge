@@ -160,14 +160,14 @@ async function fixture(t, { lose, ...overrides } = {}) {
   };
 
   const node = client(runner.token);
-  async function score(job, tier, value) {
+  async function score(job, tier, value, status = 'ok') {
     const task = await node('claim', { environment: 'synthetic', profiles: ['standard'] });
     assert.equal(task.job, job);
     assert.equal(task.test.tier, tier);
     assert.equal(task.problem.checker, 'hidden-checker');
     assert.deepEqual(task.source.files, files(prompts.length - 1));
     const report = {
-      status: 'ok',
+      status,
       score: value,
       ms: 3,
       cpu: 2,
@@ -245,6 +245,74 @@ test('director: independent feedback, two-parent collaboration, final and genera
   assert.deepEqual([manifest.validation.final.score, manifest.validation.general.score], [6, 7]);
   assert.deepEqual(source.files, files(4));
   assert.equal(f.calls.length, 15);
+});
+
+test('director: failure repair is opt-in, private to the originating agent and bounded', async (t) => {
+  const f = await fixture(t, { repairFailures: true, independentRounds: 0, limit: 6, micros: 360 }),
+    jobs = [];
+  for (const status of ['ok', 'ok', 'ok', 'wrong', 'ok']) {
+    const { job } = await f.next();
+    jobs.push(job);
+    await f.score(job, 'official', status === 'ok' ? jobs.length : 0, status);
+  }
+  assert(!JSON.stringify(f.prompts[4]).includes('candidate 3'));
+  const { job } = await f.next();
+  const { references, recent } = f.prompts[5];
+  assert.deepEqual(
+    references.map((r) => r.id),
+    [jobs[4], jobs[2], jobs[3]],
+  );
+  assert.deepEqual(references[2], {
+    id: jobs[3],
+    forkable: true,
+    failure: 'wrong',
+    source: { language: 'python', files: files(3), params: {} },
+  });
+  assert.equal(recent.at(-1).failure, 'wrong');
+  await f.score(job, 'official', 6);
+  assert.deepEqual(await f.next(), { state: 'done', reason: 'limit' });
+});
+
+test('director: failed attempts are not references by default or best candidates, and consume patience', async (t) => {
+  const f = await fixture(t, { patience: 3 });
+  for (let i = 0; i < 4; i++) {
+    const { job } = await f.next();
+    assert.deepEqual(f.prompts[i].references, []);
+    await f.score(job, 'official', 0, 'compile');
+  }
+  assert.equal(f.prompts[2].recent[0].failure, 'compile');
+  assert.deepEqual(await f.next(), { state: 'done', reason: 'plateau' });
+  const { analysis } = await f.saved();
+  assert.equal(analysis.best, null);
+  assert.deepEqual(analysis.pareto, []);
+  assert.equal(analysis.stale, 3);
+});
+
+test('director: independent repair records its parent without sharing a failed peer', async (t) => {
+  const f = await fixture(t, { repairFailures: true });
+  const a = (await f.next()).job;
+  await f.score(a, 'official', 0, 'runtime');
+  const b = (await f.next()).job;
+  await f.score(b, 'official', 0, 'compile');
+  const fixed = (await f.next()).job;
+  assert.deepEqual(f.proposals[2], [a]);
+  assert.equal(f.prompts[2].references[0].failure, 'runtime');
+  assert(!JSON.stringify(f.prompts[2]).includes('candidate 1'));
+  assert.deepEqual((await f.admin('job', { id: fixed })).parents, [a]);
+  await f.score(fixed, 'official', 1);
+  await f.score((await f.next()).job, 'official', 0, 'wrong');
+  await f.next();
+  assert.deepEqual(f.proposals[4], [fixed]);
+});
+
+test('director: infrastructure failures never send code for repair', async (t) => {
+  const f = await fixture(t, { repairFailures: true });
+  const first = (await f.next()).job;
+  for (let i = 0; i < 3; i++) await f.score(first, 'official', 0, 'infra');
+  await f.score((await f.next()).job, 'official', 1);
+  await f.next();
+  assert.equal(f.prompts[2].recent[0].failure, 'infra');
+  assert.deepEqual(f.prompts[2].references, []);
 });
 
 test('director: no generation when the next reservation would exceed the budget', async (t) => {

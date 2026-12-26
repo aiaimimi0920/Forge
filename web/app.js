@@ -1,5 +1,6 @@
 import { $, api, request, btn, table, esc, opts, fmt, short, bar, empty } from './ui.js';
 import { nodeTable } from './fleet.js';
+import { draftRow } from './verification.js';
 import { verdict } from './report.js';
 import { clearBuffers, canRetry } from './solve.js';
 const sections = {
@@ -138,12 +139,7 @@ async function render() {
         ? bar('工作草稿') +
           table(
             ['题目', '修订', '状态', '操作'],
-            w.drafts.map((d) => [
-              esc(d.title),
-              d.rev,
-              d.published ? '有发布记录' : '未发布',
-              btn('draft', '编辑', d.id) + (admin ? btn('publish', '审核发布', d.id) : ''),
-            ]),
+            w.drafts.map((d) => draftRow(d, admin)),
           )
         : '') +
       bar('不可变版本') +

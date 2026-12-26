@@ -1,6 +1,7 @@
 import { esc, json } from './ui.js';
 
-export const tiers = { sample: '样例', dev: '开发', official: '正式', final: '终测', general: '泛化' };
+import { tiers } from './coverage.js';
+export { tiers };
 export const languages = { python: 'Python', cpp: 'C++', rust: 'Rust' };
 export const raw = (label, data) =>
   `<details><summary>${esc(label)}</summary><pre>${esc(json(data))}</pre></details>`;

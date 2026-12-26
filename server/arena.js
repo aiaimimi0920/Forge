@@ -4,6 +4,8 @@ import { schedule, checkAncestor, lineage } from './seasons.js';
 import { page, upload, shard, draftProblem, snapshot, readableCases } from './datasets.js';
 import { ensure, digest, secret } from './db.js';
 import { board } from './score.js';
+import { checkSource } from './source.js';
+import { verifyApi, checkIdle, verificationView } from './verification.js';
 import { makeJob, visibleJob, validCalibration } from './scheduler.js';
 import { dispatch, monitoredFleet, scopes } from './fleet.js';
 const one = z.strictObject({ id: key }),
@@ -27,21 +29,8 @@ export async function enqueue(db, u, data, task) {
   ensure(member(u, a.scope) && ['admin', 'agent', 'member', 'author'].includes(u.role));
   const v = await db.get('version', a.version),
     p = await db.read(v.hash);
-  ensure(p.languages.includes(src.language), '不允许的语言', 422);
+  checkSource(p, src);
   ensure(Date.now() >= a.start && (!a.end || Date.now() < a.end) && !a.frozen, '竞赛尚未开始或已冻结', 409);
-  const adapter = Object.keys(p.sdk[src.language] || {}),
-    paths = [...Object.keys(src.files), ...adapter];
-  ensure(
-    new Set(paths.map((f) => f.toLowerCase())).size === paths.length &&
-      !paths.some((f) => paths.some((g) => g.toLowerCase().startsWith(f.toLowerCase() + '/'))),
-    '源码或适配器路径冲突',
-    422,
-  );
-  ensure(
-    paths.includes({ python: 'main.py', cpp: 'main.cpp', rust: 'main.rs' }[src.language]),
-    '缺少编译入口或题目适配器',
-    422,
-  );
   for (const parent of src.parents) {
     const j = await db.get('job', parent);
     await checkAncestor(db, u, j, a, canRead);
@@ -114,6 +103,7 @@ async function workspaceRows(db, project, user, inside) {
   return { project: p, ...groups };
 }
 export async function arenaApi(db, u, op, x) {
+  if (['verifydraft', 'verification', 'cancelverify'].includes(op)) return verifyApi(db, u, op, x);
   if (op === 'dispatch') return dispatch(db, u, x);
   const get = (kind) => db.get(kind, one.parse(x).id);
   if (op === 'projects') {
@@ -223,6 +213,8 @@ export async function arenaApi(db, u, op, x) {
     const d = a.id ? await db.get('draft', a.id) : db.create('draft', p.id, { owner: u.id });
     ensure(d.scope === p.id && (u.role === 'admin' || d.owner === u.id));
     ensure(!a.id || a.rev === d.rev, '草稿已变更', 409);
+    await checkIdle(db, d);
+    delete d.verification;
     Object.assign(d, {
       title: a.problem.title,
       code: a.problem.code,
@@ -232,16 +224,20 @@ export async function arenaApi(db, u, op, x) {
   }
   if (op === 'edit') {
     const d = await get('draft');
-    ensure(u.role === 'admin' || d.owner === u.id);
+    ensure(u.role === 'admin' || (u.role === 'author' && d.scope === u.scope && d.owner === u.id));
     const problem = await db.read(d.hash);
     if (problem.shards) delete problem.cases;
-    return { ...d, problem };
+    const report = d.verification
+      ? verificationView(await db.get('verification', d.verification))
+      : undefined;
+    return { ...d, problem, report };
   }
   if (op === 'publish') {
     admin(u);
     const data = one.extend({ rev: z.int() }).parse(x),
       d = await db.get('draft', data.id);
     ensure(d.rev === data.rev && d.published !== d.hash, '草稿已变更或已发布', 409);
+    await checkIdle(db, d);
     const {
       title,
       code,

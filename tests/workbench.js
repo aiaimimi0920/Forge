@@ -1,11 +1,12 @@
 // Real offline Docker evaluation. Browser, Worker and scheduler share only synthetic records.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { execFileSync } from 'node:child_process';
+import { judge } from './docker-judge.js';
 import { chromium } from 'playwright-core';
 import { fixture, origin } from './oidc-fixture.js';
 import { routeBrowser } from './browser-fixture.js';
 import { runner } from '../server/scheduler.js';
+import { arenaApi } from '../server/arena.js';
 
 const correct = `a=list(map(int,input().split()))
 best=n=1
@@ -23,29 +24,20 @@ const cases = [
   ['general', '4', '1'],
 ];
 
-async function evaluate(db, node, stage, source, expected) {
-  const call = async (op, data) => runner(db, await db.get('identity', node.id), op, data);
-  for (const status of expected) {
-    const task = await call('claim', { environment: 'browser', profiles: ['standard'] });
-    assert.equal(task.stage, stage);
-    assert.deepEqual(task.source.files, { 'main.py': source });
-    const report = JSON.parse(
-      execFileSync(
-        'python',
-        [
-          '-B',
-          '-X',
-          'utf8',
-          '-c',
-          'import sys,json; from runner.judge import evaluate; print(json.dumps(evaluate(*json.load(sys.stdin))))',
-        ],
-        { input: JSON.stringify([task.problem, task.test, task.source]), encoding: 'utf8', timeout: 85000 },
-      ),
-    );
-    assert.equal(report.status, status, report.diagnostic);
-    await call('result', { job: task.job, index: task.index, token: task.token, report });
-  }
-  assert.equal(await call('claim', { environment: 'browser', profiles: ['standard'] }), null);
+const hello = { environment: 'browser', profiles: ['standard'] };
+const call = async (db, node, op, data) => runner(db, await db.get('identity', node.id), op, data);
+async function finish(db, node, task, stage, source, status) {
+  assert.equal(task.stage, stage);
+  assert.deepEqual(task.source.files, { 'main.py': source });
+  const report = await judge(task);
+  assert.equal(report.status, status, report.diagnostic);
+  await call(db, node, 'result', { job: task.job, index: task.index, token: task.token, report });
+}
+
+async function evaluate(db, node, stage, source, expected, finished = true) {
+  for (const status of expected)
+    await finish(db, node, await call(db, node, 'claim', hello), stage, source, status);
+  if (finished) assert.equal(await call(db, node, 'claim', hello), null);
 }
 
 test('author, reviewer and participant: UI to Docker and leaderboard', async (t) => {
@@ -57,19 +49,22 @@ test('author, reviewer and participant: UI to Docker and leaderboard', async (t)
     get: async (k) => (objects.has(k) ? { text: async () => objects.get(k) } : null),
   };
   const project = db.create('project', 'root', { name: '工作台验收', public: false, language: 'python' });
-  const node = db.create('identity', project.id, {
-    role: 'runner',
-    name: 'Local Docker',
-    location: 'local',
-    trusted: true,
-    languages: ['python'],
-    profiles: ['standard'],
-    types: ['standard'],
-    memoryMB: 512,
-  });
+  const nodes = [1, 2, 3].map((i) =>
+    db.create('identity', project.id, {
+      role: 'runner',
+      name: `Local Docker ${i}`,
+      location: 'local',
+      trusted: true,
+      languages: ['python'],
+      profiles: ['standard'],
+      types: ['standard'],
+      memoryMB: 512,
+    }),
+  );
+  const [node] = nodes;
   await db.save(
     project,
-    node,
+    ...nodes,
     ...['member', 'author'].map((role) =>
       db.create('identity', project.id, { role, name: role, subject: role }),
     ),
@@ -127,7 +122,11 @@ test('author, reviewer and participant: UI to Docker and leaderboard', async (t)
       const row = el('.case-row').nth(i);
       await row.locator('select').selectOption(tier);
       await row.locator('textarea').first().fill(input);
-      await row.locator('textarea').last().fill(expected);
+      // Deliberately mis-key the first official answer, then repair it from the report.
+      await row
+        .locator('textarea')
+        .last()
+        .fill(i === 1 ? '99' : expected);
     }
     await click('#mode');
     assert.equal(JSON.parse(await el('[name=content]').inputValue()).cases.length, cases.length);
@@ -139,10 +138,75 @@ test('author, reviewer and participant: UI to Docker and leaderboard', async (t)
     await click('#save');
     await see('main', '未发布');
     assert.equal(await el('[data-action=publish]').count(), 0);
+    await click('[data-action=verifydraft]');
+    await el('[name=mode]').selectOption('json');
+    await el('[name=reference]').fill(JSON.stringify({ language: 'python', files: { 'main.py': correct } }));
+    await click('#save');
+    await see('#verification', '排队中');
+    await page.keyboard.press('Escape');
+    await click('[data-action=verifydraft]:has-text("验题报告")');
+    await see('#verification', '排队中');
+    await see('#verification', '匹配的本地节点离线');
+    await click('#verify-action');
+    await see('#verification', '已取消');
+    await click('#verify-action');
+    await el('[name=reference]').fill(correct);
+    await click('#save');
+    await see('#verification', '排队中');
+    const earlier = await call(db, node, 'claim', hello);
+    const later = await call(db, nodes[1], 'claim', hello);
+    await finish(db, nodes[1], later, 'verify', correct, 'wrong');
+    await see('#verification', '正在核对更早的测试点');
+    // Exercise both polling transitions without waiting 90 s in the browser.
+    const shiftDeadline = async (offset) => {
+      const v = await db.get('verification', earlier.job);
+      v.leases[earlier.index].until = Date.now() + offset;
+      await db.save(v);
+    };
+    await shiftDeadline(30000);
+    await see('#verification', '有测试点待续约');
+    await shiftDeadline(-1);
+    await see('#verification', '1 个测试点未按时回报');
+    const retry = await call(db, nodes[2], 'claim', hello);
+    assert.equal(retry.index, earlier.index);
+    await finish(db, nodes[2], retry, 'verify', correct, 'ok');
+    await see('#verification', '题包第 2 点');
+    await see('#verification', '重试 1 次');
+    assert.doesNotMatch(await el('#verification').textContent(), /待续约|未按时回报/);
+    assert(!/98761|actual:|best=n/.test(await el('#verification').textContent()));
+    await click('[data-action=fixcase]');
+    await see('.case-row .bad', '正式 · 原题包第 2 点');
+    const focus = el('.case-row textarea:focus');
+    assert.equal(await focus.inputValue(), '99');
+    await focus.fill(cases[1][2]);
+    await click('#save');
+    await click('[data-action=verifydraft]:has-text("参考解验题")');
+    await el('[name=reference]').fill(correct);
+    await el('[name=wrong]').fill(wrong);
+    await click('#save');
+    await see('#verification', '排队中');
+    const tasks = await Promise.all(nodes.map((n) => call(db, n, 'claim', hello)));
+    assert.deepEqual(tasks.map((task) => task.index).sort(), [0, 1, 2]);
+    await see('#verification', '3 个节点执行中');
+    await page.setViewportSize({ width: 390, height: 900 });
+    await capture('verify-mobile');
+    await page.setViewportSize({ width: 1440, height: 940 });
+    await Promise.all(tasks.map((task, i) => finish(db, nodes[i], task, 'verify', correct, 'ok')));
+    await Promise.all(nodes.slice(0, 2).map((n) => evaluate(db, n, 'verify', correct, ['ok'], false)));
+    await see('#verification', '参考解通过 5/6');
+    await evaluate(db, node, 'verify', correct, ['ok'], false);
+    await evaluate(db, node, 'verify', wrong, ['wrong']);
+    await see('#verification', '正式集第 1 点已将错误解判为 wrong');
+    await see('#verification', '参考解正式集得分 1');
+    assert(!/98761|actual:|best=n/.test(await el('#verification').textContent()));
+    await page.keyboard.press('Escape');
     await login('subject-A');
     await click('nav [data-id=problems]');
     await click('[data-action=publish]');
     await see('.review', '6 个测试点');
+    await see('.review .report', '样例 1 · 开发 1 · 正式 2 · 终测 1 · 泛化 1');
+    await see('.review .report', '参考解通过 6/6');
+    assert(!(await el('.review').textContent()).includes('未执行参考解'));
     await click('#save');
     await click('[data-action=arena]');
     await el('[name=title]').fill('RiseRun 挑战');
@@ -150,6 +214,7 @@ test('author, reviewer and participant: UI to Docker and leaderboard', async (t)
     await see('main', '暂无通过正式评测');
     await login('member');
     assert.equal(await el('[data-action=draft]').count(), 0);
+    assert.equal(await el('[data-action=verifydraft]').count(), 0);
     await click('[data-action=problem]:has-text("查看题面")');
     await click('#run');
     await see('#issue', '请先填写代码');
@@ -211,6 +276,36 @@ test('author, reviewer and participant: UI to Docker and leaderboard', async (t)
     await click('#restore');
     await see('.match', '修改提交');
     assert.equal(await el('#code').inputValue(), correct);
+    await page.keyboard.press('Escape');
+
+    // The first shard is not the full dataset. Only the last review can warn
+    // about missing tiers, without retaining the earlier private inputs in the DOM.
+    const admin = { id: 'admin', role: 'admin' };
+    const shards = [];
+    for (const [tier, input, expected] of cases.slice(0, 2)) {
+      const row = await arenaApi(db, admin, 'shard', {
+        project: project.id,
+        cases: [{ tier, input, expected }],
+      });
+      shards.push(row.id);
+    }
+    const split = await arenaApi(db, admin, 'draft', {
+      project: project.id,
+      problem: { code: 'Split', title: '分片审核', type: 'standard', statement: '分片题', shards },
+    });
+    await login('subject-A');
+    await click('nav [data-id=problems]');
+    await click(`[data-action=publish][data-id="${split.id}"]`);
+    await see('#title', '审核分片 1 / 2');
+    assert.equal(await el('.coverage').count(), 0);
+    await click('#save');
+    await see('#title', '审核分片 2 / 2');
+    await see('.coverage', '样例 1 · 开发 0 · 正式 1 · 终测 0 · 泛化 0');
+    await see('.coverage [role=alert]', '缺少开发、终测、泛化集，无法独立终测和归档');
+    assert(!(await el('#fields').textContent()).includes(cases[0][1]));
+    await page.setViewportSize({ width: 390, height: 900 });
+    await capture('review-mobile');
+    assert(await el('#save').isEnabled());
     assert.deepEqual(errors, []);
   } finally {
     await browser.close();

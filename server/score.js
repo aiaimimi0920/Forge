@@ -1,8 +1,13 @@
 import { ensure } from './db.js';
+export function weightedAverage(rows, value, weight) {
+  return (
+    rows.reduce((sum, row, i) => sum + value(row) * weight(row, i), 0) /
+    rows.reduce((sum, row, i) => sum + weight(row, i), 0)
+  );
+}
 export function summarize(cases, results, objectives) {
   ensure(cases.length && cases.length === results.length, '缺少结果', 400);
-  const weighted = (fn) =>
-    results.reduce((s, r, i) => s + fn(r) * cases[i].weight, 0) / cases.reduce((s, t) => s + t.weight, 0);
+  const weighted = (fn) => weightedAverage(results, fn, (_, i) => cases[i].weight);
   const scores = {
     score: weighted((r) => r.score),
     ms: weighted((r) => r.ms),
@@ -19,9 +24,11 @@ export function summarize(cases, results, objectives) {
     const idx = cases.flatMap((t, i) => (t.group === g ? [i] : []));
     Object.defineProperty(groups, g, {
       enumerable: true,
-      value:
-        idx.reduce((s, i) => s + results[i].score * cases[i].weight, 0) /
-        idx.reduce((s, i) => s + cases[i].weight, 0),
+      value: weightedAverage(
+        idx,
+        (i) => results[i].score,
+        (i) => cases[i].weight,
+      ),
     });
   }
   return { scores, groups };

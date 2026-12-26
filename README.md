@@ -43,10 +43,15 @@ npm run e2e
 ```powershell
 python -B -m examples F002
 node tools/forge.js validate private/F002/problem.json
+node tools/forge.js verify private/F002/problem.json private/F002/improved.json private/F002/wrong.json
 python -B -m runner.local private/F002/problem.json private/F002/improved.json
 ```
 
+   `validate` 只查结构。出题人可在可信本机用 `verify` 跑五类测试，并确认正式集能判错指定错误解；不上传题包、不发布。只想试用可直接运行 `node tools/forge.js verify examples/project`。参赛者的 `runner.local` 仍只跑样例和开发集。详见[验题范围](docs/CONTRACT.md#发布前验题)。
+
 4. “题库与版本 → 新建题目”可直接填写标准题，或导入 `problem.json`。题面支持标题、粗体、行内代码和代码块；HTML 只作为文字展示。分片、判题器和其他题型保留高级 JSON。出题者保存草稿后，由管理员审核发布，再基于发布版本创建竞赛。
+   - 发布前，草稿作者或管理员可在“工作草稿 → 参考解验题”粘贴参考解和可选的已知错误解。与离线 `verify` 不同，网页会将解法保存到私有存储，由项目授权的受信任本地节点评测，不使用云端算力。关闭窗口后可从“验题报告”查看进度、取消或重验。管理员审核时也能看到结果；重新保存草稿后需重新验题。
+   - 参考解最多同时使用 3 个节点。报告显示执行中的节点数、重试次数和等待原因。表单标准题的参考解未通过时，点“定位失败用例”可跳转到对应测试点，核对输入、预期输出和参考解后再重验。
    - 从题面或“竞赛与排名 → 开始做题”进入工作台。选择语言后直接写代码；多文件、参数、版本说明或父版本用“多文件 JSON”，例如粘贴 `improved.json` 的内容。
    - “运行测试”评测样例和开发集，“正式提交”运行隐藏正式集。两者都计入提交次数，只有通过的正式提交参与排名。已处理数包含失败点，不等于通过数。
    - 代码按身份、项目、场次和语言暂存在当前页面内存，刷新、退出后清除。已提交源码可通过“载入上次提交”或评测记录的“修改重交”恢复。报告读取失败时可重读结果，不会自动重新提交。

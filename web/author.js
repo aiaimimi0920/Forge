@@ -1,14 +1,15 @@
 import { $, api, modal, field, esc, json, opts } from './ui.js';
 import { partition } from './draft.js';
 import { caseView, description, languages, raw, statement, tiers } from './problem.js';
+import { coverageReview } from './coverage.js';
 
-export function review(p) {
+export function review(p, report = '') {
   return `<div class="review">${description(p)}
     <p><b>${p.public ? '允许公开题面与样例' : '仅项目内可见'}</b> · ${p.cases.length} 个测试点 · 发布后此版本不可修改</p>
-    ${p.cases.map(caseView).join('')}${raw('完整定义（含私有数据）', p)}</div>`;
+    ${report}${coverageReview(p.cases, !!report)}${p.cases.map(caseView).join('')}${raw('完整定义（含私有数据）', p)}</div>`;
 }
 
-const simple = (p) =>
+export const simple = (p) =>
   p?.type === 'standard' &&
   !p.checker &&
   !p.shards &&
@@ -51,8 +52,12 @@ function addCase(c) {
   return tier;
 }
 
-export async function authorProblem(id, project, mutate) {
+export async function authorProblem(id, project, mutate, failedRun) {
   const draft = id ? await api('edit', { id }) : null;
+  if (failedRun && draft?.report?.id !== failedRun) {
+    $('#issue').textContent = '草稿或验题报告已经更新，请重新打开草稿。';
+    return;
+  }
   let base = draft?.problem ?? {
     code: '',
     title: '',
@@ -158,5 +163,16 @@ export async function authorProblem(id, project, mutate) {
     }
   };
   render();
+  if (failedRun && !advanced && draft.report.state === 'failed' && draft.report.passed < draft.report.total) {
+    const { point, tier } = draft.report;
+    const row = box.querySelectorAll('.case-row')[point - 1];
+    const label = document.createElement('strong');
+    label.className = 'bad';
+    label.textContent = `上次验题未通过 · ${tiers[tier]} · 原题包第 ${point} 点`;
+    row.prepend(label);
+    row.querySelectorAll('textarea')[1].focus();
+    row.scrollIntoView({ block: 'center' });
+    return;
+  }
   box.querySelector('input,textarea')?.focus();
 }

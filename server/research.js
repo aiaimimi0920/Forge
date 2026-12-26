@@ -9,6 +9,7 @@ const config = z.strictObject({
   base: key.optional(),
   language: lang.optional(),
   independentRounds: z.int().min(0).max(300).default(0),
+  repairFailures: z.boolean().default(false),
   strategy: z.enum(['grid', 'random', 'bayes', 'ablation', 'evolution', 'agent']),
   space: z.record(ident, z.array(num).min(1).max(64)).default({}),
   seeds: z.array(z.int()).min(1).max(10).default([0]),
@@ -77,7 +78,11 @@ export async function research(db, u, op, x) {
         ensure(agent.scope === a.scope && agent.role === 'agent' && !agent.revoked);
       }
     } else
-      ensure(Object.keys(c.space).length && !c.agents.length && !c.independentRounds, '请定义搜索空间', 422);
+      ensure(
+        Object.keys(c.space).length && !c.agents.length && !c.independentRounds && !c.repairFailures,
+        '请定义搜索空间且不要设置 Agent 专用选项',
+        422,
+      );
     const t = db.create('task', a.scope, {
       ...c,
       language: j?.language ?? c.language,
@@ -191,12 +196,22 @@ export async function research(db, u, op, x) {
     ensure(!agent.revoked);
     if ((a.counts[agent.id] || 0) >= a.limit) return finish('quota');
     const independent = jobs.length < (t.independentRounds || 0) * t.agents.length;
+    const recent = jobs.filter((j) => j.owner === agent.id).slice(-5);
+    const last = recent.at(-1);
+    // Only this agent's last attempt can be returned for repair. Never send a
+    // peer's failed source, even after the independent phase in a collab arena.
+    const repair =
+      t.repairFailures &&
+      last?.state === 'failed' &&
+      ['wrong', 'compile', 'runtime', 'timeout', 'memory', 'output'].includes(last.failure) &&
+      canRead(last, agent, a);
     const pool = [base, ...jobs]
       .filter(
         (j) => j && j.state === 'done' && (!independent || j.owner === agent.id) && canRead(j, agent, a),
       )
       .sort((a, b) => utility(b.scores, t) - utility(a.scores, t))
-      .slice(0, 3);
+      .slice(0, repair ? 2 : 3);
+    if (repair) pool.push(last);
     const parents = pool.filter((j) => j.owner === agent.id || a.sharing === 'collab').map((j) => j.id);
     const p = await db.read((await db.get('version', a.version)).hash);
     const examples = await readableCases(db, p, true);
@@ -204,7 +219,7 @@ export async function research(db, u, op, x) {
       pool.map(async (j) => ({
         id: j.id,
         forkable: parents.includes(j.id),
-        scores: j.scores,
+        ...(j.state === 'failed' ? { failure: j.failure } : { scores: j.scores }),
         source: await db.read(j.source),
       })),
     );
@@ -236,10 +251,7 @@ export async function research(db, u, op, x) {
       },
       statement: p.statement,
       targets: { directions: t.directions, weights: t.weights },
-      recent: jobs
-        .filter((j) => j.owner === agent.id)
-        .slice(-5)
-        .map(({ id, scores, failure, note }) => ({ id, scores, failure, note })),
+      recent: recent.map(({ id, scores, failure, note }) => ({ id, scores, failure, note })),
       interface: p.interface,
       sdk: p.sdk[language],
       ...examples,

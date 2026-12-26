@@ -17,7 +17,7 @@ export async function fleet(db, project, now = Date.now()) {
         CASE WHEN j.scope=? THEN j.id END AS job, l.key AS idx,
         coalesce(json_extract(l.value,'$.leaseSeconds'),90) AS duration
       FROM records j, json_each(j.data,'$.leases') l
-      WHERE j.kind='job' AND json_extract(j.data,'$.state')='running' AND json_extract(l.value,'$.until')>?
+      WHERE j.kind IN ('job','verification') AND json_extract(j.data,'$.state')='running' AND json_extract(l.value,'$.until')>?
       GROUP BY node
     ) SELECT n.id,n.scope,n.rev,n.created,n.kind,
       json_remove(n.data,'$.digest','$.subject') AS data,b.deadline,b.job,b.idx,b.duration

@@ -1,7 +1,10 @@
 import { api, modal, field, show, esc, short, download, diff, json } from './ui.js';
 import { authorProblem, review } from './author.js';
+import { coverageReview } from './coverage.js';
+import { openVerification, verificationInfo } from './verification.js';
 import { openWorkbench, openReport, openSource } from './solve.js';
 import { configureNode } from './fleet.js';
+import { agentReport } from './research.js';
 const picker = (key, label, items) => field(key, label, null, items);
 export async function commands(name, id, context) {
   const { w, project, projects, refresh, go } = context;
@@ -27,23 +30,42 @@ export async function commands(name, id, context) {
       '创建项目',
     );
   if (name === 'draft') return authorProblem(id, w.project, mutate);
+  if (name === 'fixcase') {
+    const [draft, run] = id.split(':');
+    return authorProblem(draft, w.project, mutate, run);
+  }
+  if (name === 'verifydraft') return openVerification(id, refresh);
   if (name === 'publish') {
     const d = await api('edit', { id });
+    if (d.report && ['running', 'queued'].includes(d.report.state)) return openVerification(id, refresh);
+    const report = verificationInfo(d.report);
     if (d.problem.shards) {
+      const reviewed = [];
       const read = async (i) => {
         const ref = d.problem.shards[i],
           last = i === d.problem.shards.length - 1;
         const block = await api('readshard', { id: ref });
+        reviewed[i] = block.cases.map(({ tier }) => ({ tier }));
         return form(
           '审核分片 ' + (i + 1) + ' / ' + d.problem.shards.length,
-          '<pre>' + esc(json(d.problem)) + '</pre><pre>' + esc(json(block.cases)) + '</pre>',
+          (last ? report + coverageReview(reviewed.flat(), !!report) : '') +
+            '<pre>' +
+            esc(json(d.problem)) +
+            '</pre><pre>' +
+            esc(json(block.cases)) +
+            '</pre>',
           last ? () => mutate(name, { id, rev: d.rev }) : () => read(i + 1),
           last ? '确认发布' : '下一片',
         );
       };
       return read(0);
     }
-    return form('审核并冻结版本', review(d.problem), () => mutate(name, { id, rev: d.rev }), '确认发布');
+    return form(
+      '审核并冻结版本',
+      review(d.problem, report),
+      () => mutate(name, { id, rev: d.rev }),
+      '确认发布',
+    );
   }
   if (name === 'arena')
     return form(
@@ -252,12 +274,22 @@ export async function commands(name, id, context) {
           },
           'json',
         ) +
-        '<small>多目标可添加 weights，如 {"score":0.99,"ms":0.01}。多 Agent 任务另需 agents、tokens、micros、callTokens、callMicros。independentRounds 指定每个身份先独立探索的轮数。外部研发服务独立授权。</small>',
+        '<small>多目标可添加 weights，如 {"score":0.99,"ms":0.01}。多 Agent 任务另需 agents、tokens、micros、callTokens、callMicros。independentRounds 指定每个身份先独立探索的轮数。外部研发服务独立授权。</small>' +
+        picker('repairFailures', '失败源码反馈（仅 agent）', [
+          ['off', '关闭 · 只反馈失败类型'],
+          ['on', '允许研发服务读取该身份上次失败的源码以便修正'],
+        ]),
       (d) => {
         const [id, language] = d.base.split(':');
         if (language && d.strategy !== 'agent') throw Error('从题面开始请选择 agent 策略');
+        const config = JSON.parse(d.config);
+        if (Object.hasOwn(config, 'repairFailures'))
+          throw Error('请在下方选择失败源码反馈，不要在参数中重复设置');
+        if (d.repairFailures === 'on' && d.strategy !== 'agent')
+          throw Error('失败源码反馈仅适用于 agent 策略');
         return mutate(name, {
-          ...JSON.parse(d.config),
+          ...config,
+          repairFailures: d.repairFailures === 'on',
           base: language ? undefined : id,
           language,
           arena: language ? id : jobs.find((j) => j.id === id).arena,
@@ -269,6 +301,7 @@ export async function commands(name, id, context) {
   }
   if (name === 'task') {
     const { ticket, ...t } = w.tasks.find((t) => t.id === id);
+    if (t.strategy === 'agent') return modal('研发轮次与修正记录', agentReport(t, w.jobs));
     return show('实验历史与敏感性', t);
   }
   if (name === 'compare') {
