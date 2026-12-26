@@ -18,7 +18,7 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def api(op, payload):
+def api(op, payload, *, short_lease=False):
     url = os.environ.get("FORGE_URL", "http://127.0.0.1:8791")
     if url == "production":
         url = "https://forge.aiaimimi.com"
@@ -43,9 +43,11 @@ def api(op, payload):
             "Content-Type": "application/json",
             "User-Agent": "Forge-Runner/0.1",
             "Authorization": "Bearer " + os.environ["FORGE_KEY"],
+            **({"X-Forge-Lease": "short"} if short_lease and op == "claim" else {}),
         },
     )
-    with build_opener(ProxyHandler({}), NoRedirect()).open(req, timeout=25) as r:
+    timeout = 12 if short_lease and op == "heartbeat" else 25
+    with build_opener(ProxyHandler({}), NoRedirect()).open(req, timeout=timeout) as r:
         return json.load(r)
 
 
@@ -58,12 +60,17 @@ def work(call, profiles, cache):
     lease = {k: task[k] for k in ("job", "index", "token")}
     stop = threading.Event()
     lost = threading.Event()
+    renewal_error = None
 
     def renew():
-        while not stop.wait(25):
+        nonlocal renewal_error
+        interval = 10 if task.get("leaseSeconds") == 45 else 25
+        while not stop.wait(interval):
             try:
                 call("heartbeat", lease)
-            except (URLError, TimeoutError, OSError):
+            except Exception as exc:
+                # Cancel the sandbox first, then surface the failure on the main thread.
+                renewal_error = exc
                 lost.set()
                 return
 
@@ -93,9 +100,10 @@ def work(call, profiles, cache):
         cancelled.reset(context)
         stop.set()
         t.join()
-    if not lost.is_set():
-        call("result", dict(**lease, report=report))
-        print(task["job"], task["index"], report["status"], flush=True)
+    if renewal_error is not None:
+        raise renewal_error
+    call("result", dict(**lease, report=report))
+    print(task["job"], task["index"], report["status"], flush=True)
     return True
 
 

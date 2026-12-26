@@ -57,6 +57,8 @@ export function compatible(job, node) {
 }
 const live = (j, i, now) => j.leases[i]?.until > now;
 const active = (j) => ['queued', 'running'].includes(j.state);
+const shortSeconds = 45,
+  defaultSeconds = 90;
 const claim = z.strictObject({
   segmented: z.boolean().default(false),
   environment: label,
@@ -100,16 +102,26 @@ const checkpoint = token.extend({
   cpu: counter,
   memory: counter,
 });
-export async function runner(db, u, op, input) {
+export async function runner(db, u, op, input, shortLease = false) {
+  // Only immutable blobs survive a rolled-back write, never the queue or lease state.
+  const blobs = new Map();
+  const read = (hash) => {
+    if (!blobs.has(hash)) blobs.set(hash, db.read(hash));
+    return blobs.get(hash);
+  };
+  let detail;
+  const putReport = (value) => (detail ??= db.put(value));
   for (let n = 0; ; n++) {
     try {
-      return await execute(db, u, op, input);
+      return await execute(db, u, op, input, { shortLease, read, putReport });
     } catch (e) {
-      if (n >= 3 || op === 'claim' || e.status !== 409 || e.message !== '状态已更新，请重新读取') throw e;
+      if (n >= 3 || e.status !== 409 || e.message !== '状态已更新，请重新读取') throw e;
+      // Never re-authorize a stale claim after a rotation, pause or share withdrawal.
+      if (op === 'claim' && (await db.get('identity', u.id)).rev !== u.rev) throw e;
     }
   }
 }
-async function execute(db, u, op, input) {
+async function execute(db, u, op, input, { shortLease, read, putReport }) {
   ensure(u.role === 'runner');
   const now = Date.now();
   if (op === 'calibrate') {
@@ -147,32 +159,31 @@ async function execute(db, u, op, input) {
         .all()
     ).results.map(db.decode);
     const rosters = new Map();
+    const hasAlternative = async (job, location) => {
+      if (!rosters.has(job.scope)) rosters.set(job.scope, await fleet(db, job.scope, now));
+      return rosters
+        .get(job.scope)
+        .some(
+          (n) =>
+            n.id !== u.id &&
+            n.status === 'idle' &&
+            (!location || n.location === location) &&
+            compatible(job, n) &&
+            n.inventory &&
+            matchingProfile(job.requirements, n.inventory),
+        );
+    };
     const here = { ...u, seen: now, environment: hello.environment, inventory: hello };
     const busy = (n) =>
       jobs.some((j) => Object.values(j.leases).some((l) => l.until > now && l.runner === n.id));
     if (busy(u)) return null;
     for (const j of jobs) {
       if (!compatible(j, u) || !matchingProfile(j.requirements, hello)) continue;
-      const preferred = { preferCloud: 'cloud', preferLocal: 'local' }[j.requirements.policy];
-      if (preferred && preferred !== u.location && now - j.created < 30000 && !rosters.has(j.scope))
-        rosters.set(j.scope, await fleet(db, j.scope, now));
-      if (
-        preferred &&
-        preferred !== u.location &&
-        now - j.created < 30000 &&
-        rosters
-          .get(j.scope)
-          .some(
-            (n) =>
-              compatible(j, n) &&
-              n.inventory &&
-              matchingProfile(j.requirements, n.inventory) &&
-              n.location === preferred &&
-              n.seen > now - 30000 &&
-              !n.busy,
-          )
-      )
-        continue;
+      const preferred =
+        now - j.created < 30000
+          ? { preferCloud: 'cloud', preferLocal: 'local' }[j.requirements.policy]
+          : null;
+      if (preferred && preferred !== u.location && (await hasAlternative(j, preferred))) continue;
       const index = Array.from({ length: j.total }, (_, i) => i).find((i) => !j.parts[i] && !live(j, i, now));
       if (index === undefined) continue;
       if ((j.attempts[index] || 0) >= 3) {
@@ -182,16 +193,24 @@ async function execute(db, u, op, input) {
         await db.save(j);
         continue;
       }
+      // Give another ready runner one poll cycle before the failed owner consumes a retry.
+      const previous = j.leases[index];
+      if (previous?.runner === u.id && now - previous.until < 12000 && (await hasAlternative(j, preferred)))
+        continue;
       const v = await db.get('version', j.version),
-        [p, source] = await Promise.all([db.read(v.hash), db.read(j.source)]);
+        [p, source] = await Promise.all([read(v.hash), read(j.source)]);
       const test = await materialize(db, casesFor(p, j.stage)[index]);
       const resume = j.checks?.[index] ? await db.read(j.checks[index].hash) : undefined;
-      delete p.cases;
-      delete p.shards;
+      const { cases, shards, ...problem } = p;
+      const started = Date.now();
+      const fast = shortLease && u.location === 'local';
+      here.seen = started;
       const lease = {
         runner: u.id,
         token: secret(),
-        until: Date.now() + 90000,
+        started,
+        ...(fast ? { leaseSeconds: shortSeconds } : {}),
+        until: started + (fast ? shortSeconds : defaultSeconds) * 1000,
         environment: hello.environment,
       };
       j.leases[index] = lease;
@@ -202,7 +221,8 @@ async function execute(db, u, op, input) {
         job: j.id,
         index,
         token: lease.token,
-        problem: p,
+        ...(fast ? { leaseSeconds: lease.leaseSeconds } : {}),
+        problem,
         test,
         resume,
         source,
@@ -223,12 +243,12 @@ async function execute(db, u, op, input) {
       scopes(u).includes(j.scope) &&
       lease?.runner === u.id &&
       lease.token === a.token &&
-      lease.until > now,
+      lease.until > Date.now(),
     '租约已失效',
     409,
   );
   if (op === 'heartbeat') {
-    lease.until = now + 90000;
+    lease.until = Date.now() + (lease.leaseSeconds ?? defaultSeconds) * 1000;
     await db.save(j);
     return { until: lease.until };
   }
@@ -246,6 +266,7 @@ async function execute(db, u, op, input) {
     );
     j.checks ??= {};
     j.checks[a.index] = { step, ms, cpu, memory, hash: await db.put({ step, state, ms, cpu, memory }) };
+    ensure(lease.until > Date.now(), '租约已失效', 409);
     await db.save(j);
     return { step };
   }
@@ -253,6 +274,8 @@ async function execute(db, u, op, input) {
   delete j.leases[a.index];
   const r = a.report;
   if (r.status === 'infra' && j.attempts[a.index] < 3) {
+    // Expired marker only: no token, no capacity reservation, no case or source data.
+    j.leases[a.index] = { runner: u.id, until: now };
     await db.save(j);
     return { retry: true };
   }
@@ -260,14 +283,21 @@ async function execute(db, u, op, input) {
     ensure(monotone(r) && r.ms <= j.requirements.timeMs, '用例计量无效', 422);
   if (prev) delete j.checks[a.index];
   const { diagnostic, ...small } = r;
-  j.parts[a.index] = { ...small, detail: await db.put(r), runner: u.id, environment: lease.environment };
+  j.parts[a.index] = {
+    ...small,
+    detail: await putReport(r),
+    runner: u.id,
+    environment: lease.environment,
+    ...(lease.started == null ? {} : { turnaroundMs: Math.max(0, now - lease.started) }),
+    ...(j.attempts[a.index] > 1 ? { retries: j.attempts[a.index] - 1 } : {}),
+  };
   if (r.status !== 'ok') {
     j.state = 'failed';
     j.failure = r.status;
     j.leases = {};
   } else if (Object.keys(j.parts).length === j.total) {
     const v = await db.get('version', j.version),
-      p = await db.read(v.hash),
+      p = await read(v.hash),
       cases = casesFor(p, j.stage);
     const summary = summarize(
       cases,
@@ -287,6 +317,7 @@ async function execute(db, u, op, input) {
         ]),
       );
   }
+  ensure(lease.until > Date.now(), '租约已失效', 409);
   await db.save(j);
   return { state: j.state };
 }

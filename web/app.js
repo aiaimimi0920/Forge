@@ -348,6 +348,8 @@ function clearProjectLink() {
   if (new URLSearchParams(location.hash.slice(1)).has('project'))
     history.replaceState(null, '', location.pathname + location.search);
 }
+const workspace = (project, isAdmin) =>
+  api('workspace', { project, includeRunners: page === 'nodes' && isAdmin });
 async function refresh(selected = project()) {
   const current = ++loading;
   ++view;
@@ -361,9 +363,7 @@ async function refresh(selected = project()) {
     [nextUser, nextProjects] = await Promise.all([api('me'), api('projects')]);
     if (nextUser.project !== next) throw Error('身份切换失败，请重新登录');
   }
-  const data = next
-    ? await api('workspace', { project: next, includeRunners: nextUser.role === 'admin' })
-    : null;
+  const data = next ? await workspace(next, nextUser.role === 'admin') : null;
   if (current !== loading) return;
   if (user && user.id !== nextUser.id) clearBuffers();
   user = nextUser;
@@ -400,6 +400,7 @@ function execute(name, id) {
   }
   if (name === 'nav') {
     page = id;
+    if (page === 'nodes' && admin) return refresh();
     return render();
   }
   const origin = project();
@@ -484,7 +485,7 @@ setInterval(async () => {
     current = w;
   try {
     await safe(async () => {
-      const data = await api('workspace', { project: current.project.id, includeRunners: admin });
+      const data = await workspace(current.project.id, admin);
       if (before !== view || current !== w || blocked() || project() !== data.project.id) return;
       if (JSON.stringify(data) === JSON.stringify(current)) return;
       const scroll = [...document.querySelectorAll('.board')].map((b) => b.scrollLeft);

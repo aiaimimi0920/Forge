@@ -13,16 +13,19 @@ export async function fleet(db, project, now = Date.now()) {
   const rows = await db
     .sql(
       `WITH busy AS (
-      SELECT json_extract(l.value,'$.runner') AS node, max(json_extract(l.value,'$.until')) AS deadline
+      SELECT json_extract(l.value,'$.runner') AS node, max(json_extract(l.value,'$.until')) AS deadline,
+        CASE WHEN j.scope=? THEN j.id END AS job, l.key AS idx,
+        coalesce(json_extract(l.value,'$.leaseSeconds'),90) AS duration
       FROM records j, json_each(j.data,'$.leases') l
       WHERE j.kind='job' AND json_extract(j.data,'$.state')='running' AND json_extract(l.value,'$.until')>?
       GROUP BY node
     ) SELECT n.id,n.scope,n.rev,n.created,n.kind,
-      json_remove(n.data,'$.digest','$.subject') AS data,b.deadline
+      json_remove(n.data,'$.digest','$.subject') AS data,b.deadline,b.job,b.idx,b.duration
     FROM records n LEFT JOIN busy b ON n.id=b.node
     WHERE n.kind='identity' AND json_extract(n.data,'$.role')='runner'
       AND (n.scope=? OR EXISTS(SELECT 1 FROM json_each(n.data,'$.sharedProjects') WHERE value=?))
     ORDER BY n.created`,
+      project,
       now,
       project,
       project,
@@ -41,8 +44,43 @@ export async function fleet(db, project, now = Date.now()) {
           : n.seen > now - 30000
             ? 'idle'
             : 'offline';
-    return [{ ...n, busy, status }];
+    const lease = row.job
+      ? {
+          job: row.job,
+          index: Number(row.idx),
+          remainingSeconds: Math.ceil((row.deadline - now) / 1000),
+          duration: row.duration,
+        }
+      : undefined;
+    return [{ ...n, busy, status, ...(lease ? { lease } : {}) }];
   });
+}
+
+// Keep history aggregation off the hot claim/dispatch path and scoped to the selected project.
+export async function monitoredFleet(db, project) {
+  const now = Date.now();
+  const [nodes, stats] = await Promise.all([
+    fleet(db, project, now),
+    db
+      .sql(
+        `WITH recent AS (
+      SELECT data FROM records WHERE kind='job' AND scope=? ORDER BY created DESC,id DESC LIMIT 20
+    ) SELECT json_extract(p.value,'$.runner') AS node, count(*) AS completed,
+      sum(json_extract(p.value,'$.status')='ok') AS passed,
+      avg(json_extract(p.value,'$.turnaroundMs')) AS averageMs,
+      sum(CASE WHEN json_extract(p.value,'$.turnaroundMs') IS NOT NULL
+        THEN coalesce(json_extract(p.value,'$.retries'),0) END) AS retries
+    FROM recent r, json_each(r.data,'$.parts') p GROUP BY node`,
+        project,
+      )
+      .all(),
+  ]);
+  const history = new Map(stats.results.map(({ node, ...values }) => [node, values]));
+  return nodes.map((n) => ({
+    ...n,
+    pollSecondsAgo: n.seen ? Math.max(0, Math.floor((now - n.seen) / 1000)) : null,
+    recent: history.get(n.id) ?? { completed: 0, passed: 0, averageMs: null, retries: 0 },
+  }));
 }
 
 export async function dispatch(db, user, input) {

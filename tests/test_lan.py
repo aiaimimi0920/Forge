@@ -3,11 +3,14 @@ import os
 import shlex
 import threading
 import unittest
+from contextlib import redirect_stdout
+from http.client import IncompleteRead
 from unittest.mock import patch
 from urllib.error import HTTPError
 
-from runner.lan import Engine, read_key, serve
-from runner.sandbox import docker_env
+from runner.__main__ import work
+from runner.lan import Engine, ServiceFailure, invoke, read_key, serve
+from runner.sandbox import cancelled, docker_env
 
 IMAGE = "sha256:" + "a" * 64
 
@@ -73,3 +76,87 @@ class LanTests(unittest.TestCase):
         work.side_effect = HTTPError("https://example.invalid", 401, "", {}, None)
         self.assertEqual(serve(Engine(IMAGE), threading.Event()), 1)
         work.assert_called_once()
+
+    @patch("runner.lan.subprocess.check_output", return_value=(IMAGE + ":linux\n").encode())
+    @patch("runner.lan.api")
+    def test_bounded_backoff_and_sanitized_logs(self, send, inspect):
+        def error(status):
+            return HTTPError("https://example.invalid/private", status, "private", {}, None)
+
+        send.side_effect = [
+            error(409),
+            TimeoutError("private"),
+            None,
+            IncompleteRead(b"private"),
+            error(429),
+            error(401),
+        ]
+        stopped = threading.Event()
+        log = io.StringIO()
+        with patch.object(stopped, "wait") as wait, redirect_stdout(log):
+            self.assertEqual(serve(Engine(IMAGE), stopped), 1)
+        delays = [call.args[0] for call in wait.call_args_list]
+        self.assertEqual(len(delays), 5)
+        self.assertTrue(0.75 <= delays[0] <= 1 and 1.5 <= delays[1] <= 2)
+        self.assertEqual(delays[2], 9)
+        self.assertTrue(0.75 <= delays[3] <= 1)
+        self.assertEqual(delays[4], 25)
+        self.assertIn("claim: HTTP 409", log.getvalue())
+        self.assertIn("claim: IncompleteRead", log.getvalue())
+        self.assertIn("stopped: claim HTTP 401", log.getvalue())
+        self.assertNotIn("private", log.getvalue())
+
+    @patch("runner.lan.api", side_effect=TimeoutError("private"))
+    def test_result_timeout_not_replayed(self, send):
+        with self.assertRaises(ServiceFailure) as failure:
+            invoke("result", {"token": "private"})
+        self.assertEqual(failure.exception.op, "result")
+        self.assertNotIn("private", str(failure.exception))
+        send.assert_called_once()
+
+    def test_failed_renewal_cancels_sandbox_and_suppresses_result(self):
+        for fields, seconds in [({}, 25), ({"leaseSeconds": 45}, 10)]:
+            calls = []
+
+            def call(op, data):
+                calls.append(op)
+                if op == "claim":
+                    return dict(
+                        job="fixture",
+                        index=0,
+                        token="private",
+                        problem={"profile": "standard", "timeMs": 3000},
+                        sourceHash="hash",
+                        source={},
+                        test={},
+                        **fields,
+                    )
+                raise TimeoutError()
+
+            def evaluate(*args):
+                self.assertTrue(cancelled.get().is_set())
+                return {"status": "infra"}
+
+            with (
+                patch("runner.__main__.threading.Thread") as thread,
+                patch.object(threading.Event, "wait", return_value=False) as wait,
+                patch("runner.__main__.evaluate", side_effect=evaluate) as judge,
+            ):
+                thread.return_value.start.side_effect = lambda: thread.call_args.kwargs["target"]()
+                with self.assertRaises(TimeoutError):
+                    work(call, {"standard": IMAGE}, {})
+                judge.assert_called_once()
+                wait.assert_called_once_with(seconds)
+            self.assertEqual(calls, ["claim", "heartbeat"])
+
+    @patch.dict(os.environ, FORGE_KEY="fixture", FORGE_URL="http://127.0.0.1:8791")
+    @patch("runner.__main__.build_opener")
+    def test_lan_short_lease_advertised_only_on_claim(self, build):
+        send = build.return_value.open
+        send.side_effect = TimeoutError()
+        for op in ("claim", "heartbeat", "result"):
+            with self.assertRaises(ServiceFailure):
+                invoke(op, {})
+            headers = dict(send.call_args.args[0].header_items())
+            self.assertEqual(headers.get("X-forge-lease"), "short" if op == "claim" else None)
+            self.assertEqual(send.call_args.kwargs["timeout"], 12 if op == "heartbeat" else 25)

@@ -56,6 +56,11 @@ test('NAccount-only browser workspace', async (t) => {
     assert((await page.locator('dialog pre').textContent()).includes('得分'));
     await page.keyboard.press('Escape');
     await page.locator('nav [data-id="nodes"]').click();
+    await page.getByText('当前租约 / 上次轮询', { exact: true }).waitFor();
+    await page.getByText('尚未轮询', { exact: true }).first().waitFor();
+    await page.setViewportSize({ width: 390, height: 900 });
+    assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    await page.setViewportSize({ width: 1440, height: 940 });
     await page.locator('[data-action="dispatch"]').click();
     await page.locator('select[name=mode]').selectOption('pause');
     await page.locator('dialog label').filter({ hasText: 'Other' }).locator('select').selectOption('allow');

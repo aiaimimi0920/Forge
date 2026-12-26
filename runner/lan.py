@@ -1,7 +1,9 @@
 """One pinned Docker engine: Windows desktop, native Linux or a Linux SSH peer."""
 
 import argparse
+import json
 import os
+import random
 import re
 import shlex
 import signal
@@ -9,8 +11,9 @@ import subprocess
 import sys
 import threading
 from contextlib import contextmanager
+from http.client import HTTPException
 from pathlib import Path
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 
 from .__main__ import api, work
 from .judge import evaluate
@@ -123,27 +126,57 @@ def smoke(image):
     print("sandbox verified", flush=True)
 
 
+class ServiceFailure(OSError):
+    def __init__(self, op, error):
+        self.op = op
+        self.code = error.code if isinstance(error, HTTPError) else None
+        self.reason = f"HTTP {self.code}" if self.code else type(error).__name__
+        super().__init__(op, self.reason)
+
+
+def invoke(op, data):
+    try:
+        return api(op, data, short_lease=True)
+    except (OSError, HTTPException, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        # Never include a URL, response body, credential or guest content in service logs.
+        raise ServiceFailure(op, exc) from None
+
+
 def serve(engine, stopped):
     cache = {}
+    backoff = 1
+    idle = 9
     while not stopped.is_set():
+        phase = "engine"
         try:
             with engine.ready() as check:
                 while not stopped.is_set():
+                    phase = "engine"
                     check()
                     if stopped.is_set():
                         break
-                    if not work(api, {"standard": engine.image}, cache):
-                        stopped.wait(9)
+                    phase = "sandbox"
+                    worked = work(invoke, {"standard": engine.image}, cache)
+                    backoff = 1
+                    if worked:
+                        idle = 2
+                    else:
+                        stopped.wait(idle)
+                        idle = min(9, idle * 2)
             break
-        except HTTPError as e:
-            if e.code not in (409, 429, 500, 502, 503, 504):
-                print("stopped: HTTP", e.code, flush=True)
-                return 1
-        except (OSError, URLError, subprocess.SubprocessError):
-            pass
+        except (OSError, subprocess.SubprocessError) as exc:
+            failure = exc if isinstance(exc, ServiceFailure) else ServiceFailure(phase, exc)
+        if failure.code not in (None, 409, 429, 500, 502, 503, 504):
+            print("stopped:", failure.op, failure.reason, flush=True)
+            return 1
         # Never retry a lease or a result. A new claim is independently guarded.
-        print("engine or service unavailable, waiting for next claim", flush=True)
-        stopped.wait(25)
+        if failure.code == 429:
+            delay = 25
+        else:
+            delay = backoff * random.uniform(0.75, 1.0)
+            backoff = min(25, backoff * 2)
+        print(f"{failure.op}: {failure.reason}; next claim in {delay:.2f}s", flush=True)
+        stopped.wait(delay)
     return 0
 
 

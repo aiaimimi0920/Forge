@@ -5,7 +5,7 @@ import { page, upload, shard, draftProblem, snapshot, readableCases } from './da
 import { ensure, digest, secret } from './db.js';
 import { board } from './score.js';
 import { makeJob, visibleJob, validCalibration } from './scheduler.js';
-import { dispatch, fleet, scopes } from './fleet.js';
+import { dispatch, monitoredFleet, scopes } from './fleet.js';
 const one = z.strictObject({ id: key }),
   scope = z.strictObject({ project: key });
 export const admin = (u) => ensure(u.role === 'admin');
@@ -192,7 +192,7 @@ export async function arenaApi(db, u, op, x) {
             .map((j) => visibleJob(j, u))
         : [],
       people: u.role === 'admin' ? people.map(safeIdentity) : [],
-      ...(includeRunners && u.role === 'admin' ? { runners: await fleet(db, project) } : {}),
+      ...(includeRunners && u.role === 'admin' ? { runners: await monitoredFleet(db, project) } : {}),
       drafts: inside
         ? drafts.filter((d) => u.role === 'admin' || d.owner === u.id).map(({ hash, ...d }) => d)
         : [],
