@@ -1,12 +1,14 @@
 import argparse
 import json
 import os
+import ssl
 import subprocess
 import threading
 import time
+from http.client import HTTPSConnection
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
-from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
 
 from .calibration import calibrate, inventory
 from .judge import evaluate
@@ -16,6 +18,30 @@ from .sandbox import DEFAULT, cancelled, docker_env
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, *args):
         return None
+
+
+class LanHTTPS(HTTPSHandler):
+    """Fail over slow addresses before handing a connected socket to urllib."""
+
+    @staticmethod
+    def connect(host, *, timeout):
+        # The socket timeout is per address, not a deadline for all DNS answers.
+        # Only retry connection setup. No HTTP headers or body have been sent yet.
+        started = time.monotonic()
+        for attempt in range(2):
+            conn = HTTPSConnection(host, timeout=min(3, timeout))
+            try:
+                conn.connect()
+                conn.sock.settimeout(timeout)
+                conn.timeout = timeout
+                return conn
+            except OSError as exc:
+                conn.close()
+                if attempt or isinstance(exc, ssl.SSLError) or time.monotonic() - started >= 8:
+                    raise
+
+    def https_open(self, req):
+        return self.do_open(self.connect, req)
 
 
 def api(op, payload, *, short_lease=False):
@@ -47,7 +73,10 @@ def api(op, payload, *, short_lease=False):
         },
     )
     timeout = 12 if short_lease and op == "heartbeat" else 25
-    with build_opener(ProxyHandler({}), NoRedirect()).open(req, timeout=timeout) as r:
+    handlers = [ProxyHandler({}), NoRedirect()]
+    if short_lease and u.scheme == "https":
+        handlers.append(LanHTTPS())
+    with build_opener(*handlers).open(req, timeout=timeout) as r:
         return json.load(r)
 
 

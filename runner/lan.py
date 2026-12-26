@@ -13,7 +13,7 @@ import threading
 from contextlib import contextmanager
 from http.client import HTTPException
 from pathlib import Path
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 
 from .__main__ import api, work
 from .judge import evaluate
@@ -130,7 +130,14 @@ class ServiceFailure(OSError):
     def __init__(self, op, error):
         self.op = op
         self.code = error.code if isinstance(error, HTTPError) else None
-        self.reason = f"HTTP {self.code}" if self.code else type(error).__name__
+        cause = (
+            error.reason
+            if isinstance(error, URLError) and isinstance(error.reason, OSError)
+            else error
+        )
+        self.reason = f"HTTP {self.code}" if self.code else type(cause).__name__
+        if not self.code and isinstance(getattr(cause, "errno", None), int):
+            self.reason += f" errno={cause.errno}"
         super().__init__(op, self.reason)
 
 

@@ -1,14 +1,15 @@
 import io
 import os
 import shlex
+import ssl
 import threading
 import unittest
 from contextlib import redirect_stdout
 from http.client import IncompleteRead
-from unittest.mock import patch
-from urllib.error import HTTPError
+from unittest.mock import MagicMock, patch
+from urllib.error import HTTPError, URLError
 
-from runner.__main__ import work
+from runner.__main__ import LanHTTPS, work
 from runner.lan import Engine, ServiceFailure, invoke, read_key, serve
 from runner.sandbox import cancelled, docker_env
 
@@ -16,6 +17,48 @@ IMAGE = "sha256:" + "a" * 64
 
 
 class LanTests(unittest.TestCase):
+    @patch("runner.__main__.HTTPSConnection")
+    def test_lan_connect_failover_before_send(self, factory):
+        slow, ready = MagicMock(), MagicMock()
+        slow.connect.side_effect = TimeoutError()
+        factory.side_effect = [slow, ready]
+        self.assertIs(LanHTTPS.connect("example.invalid", timeout=12), ready)
+        self.assertEqual(factory.call_count, 2)
+        factory.assert_called_with("example.invalid", timeout=3)
+        slow.close.assert_called_once()
+        slow.request.assert_not_called()
+        ready.connect.assert_called_once()
+        ready.sock.settimeout.assert_called_once_with(12)
+        self.assertEqual(ready.timeout, 12)
+
+    @patch("runner.__main__.HTTPSConnection")
+    def test_lan_connect_limits(self, factory):
+        for error, elapsed, attempts in [
+            (ssl.SSLCertVerificationError(), 0, 1),
+            (TimeoutError(), 8, 1),
+            (OSError(101, "private"), 1, 2),
+        ]:
+            factory.reset_mock()
+            factory.return_value.connect.side_effect = error
+            with patch("runner.__main__.time.monotonic", side_effect=[0, elapsed]):
+                with self.assertRaises(type(error)):
+                    LanHTTPS.connect("example.invalid", timeout=25)
+            self.assertEqual(factory.call_count, attempts)
+            self.assertEqual(factory.return_value.close.call_count, attempts)
+        failure = ServiceFailure("claim", URLError(OSError(101, "private")))
+        self.assertEqual(failure.reason, "OSError errno=101")
+
+    @patch.dict(os.environ, FORGE_KEY="fixture", FORGE_URL="https://example.invalid")
+    @patch("runner.__main__.HTTPSConnection")
+    def test_lan_does_not_reconnect_after_send(self, factory):
+        conn = factory.return_value
+        conn.getresponse.side_effect = TimeoutError("private")
+        with self.assertRaises(ServiceFailure):
+            invoke("result", {"token": "private"})
+        factory.assert_called_once_with("example.invalid", timeout=3)
+        conn.request.assert_called_once()
+        conn.sock.settimeout.assert_called_once_with(25)
+
     def test_native_socket_is_not_a_bridge(self):
         engine = Engine(IMAGE, native=True)
         self.assertEqual(
