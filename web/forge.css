@@ -370,6 +370,17 @@ dialog {
 dialog::backdrop {
   background: #000a;
 }
+dialog:has(.generation-usage) {
+  width: min(1100px, 94vw);
+}
+.generation-usage {
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+  margin-bottom: 16px;
+}
+.generation-usage ul {
+  padding-left: 20px;
+}
 body:has(dialog[open]) main {
   overflow: hidden;
 }

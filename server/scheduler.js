@@ -5,11 +5,27 @@ import { z } from 'zod';
 import { materialize } from './datasets.js';
 import { fleet, scopes } from './fleet.js';
 import {
+  capacityFor,
+  carryTurn,
+  competingStart,
+  constrained,
+  fasterTailPeer,
+  orderQueue,
+  pendingJobs,
+  placementHints,
+  pythonCheck,
+  retryContext,
+  spareDemand,
+  warmJobs,
+  yieldRetry,
+} from './placement.js';
+import { executionSummary, recordHandoff, recordStartupTimeout } from './execution.js';
+import { experimentStep, recordExperiment } from './experiment-run.js';
+import {
   verificationCase,
   recordVerification,
   failVerification,
   nextVerificationIndex,
-  runningPoints,
   testingWrong,
 } from './verification-run.js';
 export function casesFor(p, stage) {
@@ -67,6 +83,7 @@ export function compatible(job, node) {
 }
 const live = (j, i, now) => j.leases[i]?.until > now;
 const active = (j) => ['queued', 'running'].includes(j.state);
+
 const shortSeconds = 45,
   defaultSeconds = 90;
 const claim = z.strictObject({
@@ -96,6 +113,7 @@ export function matchingProfile(req, hello) {
   const installed = hello.dependencies[req.profile] || [];
   const expected = req.dependencies || [];
   return (
+    (!req.environment || (req.environment === hello.environment && !hello.recovering)) &&
     (!req.baseline || req.baseline.environment === hello.environment) &&
     (!(req.steps > 1) || hello.segmented) &&
     hello.profiles.includes(req.profile) &&
@@ -141,8 +159,21 @@ async function quickCase(db, job, now) {
   )?.idx;
 }
 
-export async function runner(db, u, op, input, shortLease = false, linkRecovering = false) {
-  const recovering = shortLease && u.location === 'local' && linkRecovering;
+const tailGrace = Symbol('tailGrace');
+export async function runner(
+  db,
+  u,
+  op,
+  input,
+  shortLease = false,
+  linkRecovering = false,
+  startupHeader,
+  pressureHeader,
+  warmHeader,
+) {
+  const local = op === 'claim' && shortLease && u.location === 'local';
+  const hints = local ? placementHints(linkRecovering, startupHeader, pressureHeader) : {};
+  const warm = local ? warmJobs(warmHeader) : [];
   // Only immutable blobs survive a rolled-back write, never the queue or lease state.
   const blobs = new Map();
   const read = (hash) => {
@@ -151,9 +182,17 @@ export async function runner(db, u, op, input, shortLease = false, linkRecoverin
   };
   let detail;
   const putReport = (value) => (detail ??= db.put(value));
+  const context = { shortLease, hints, warm, read, putReport, grace: competingStart(hints, startupHeader) };
   for (let n = 0; ; n++) {
     try {
-      return await execute(db, u, op, input, { shortLease, recovering, read, putReport });
+      const result = await execute(db, u, op, input, context);
+      if (result !== tailGrace) return result;
+      // No reservation or transaction is held. Re-read eligibility, queue and
+      // leases after the pause; a revision conflict must not restart the timer.
+      context.grace = false;
+      await new Promise((resolve) => setTimeout(resolve, 350));
+      ensure((await db.get('identity', u.id)).rev === u.rev, '节点配置已更新', 409);
+      return await execute(db, u, op, input, context);
     } catch (e) {
       if (n >= 3 || e.status !== 409 || e.message !== '状态已更新，请重新读取') throw e;
       // Never re-authorize a stale claim after a rotation, pause or share withdrawal.
@@ -161,7 +200,7 @@ export async function runner(db, u, op, input, shortLease = false, linkRecoverin
     }
   }
 }
-async function execute(db, u, op, input, { shortLease, recovering, read, putReport }) {
+async function execute(db, u, op, input, { shortLease, hints, warm, read, putReport, grace }) {
   ensure(u.role === 'runner');
   const now = Date.now();
   if (op === 'calibrate') {
@@ -190,62 +229,56 @@ async function execute(db, u, op, input, { shortLease, recovering, read, putRepo
   if (op === 'claim') {
     const hello = claim.parse(input);
     if (u.paused || !u.trusted) return null;
-    const jobs = (
-      await db
-        .sql(
-          `WITH projects AS (SELECT value FROM json_each(?))
-           SELECT * FROM records WHERE scope IN projects AND kind='job' AND json_extract(data,'$.state') IN ('queued','running')
-           UNION ALL
-           SELECT * FROM records WHERE scope IN projects AND kind='verification' AND json_extract(data,'$.state') IN ('queued','running')
-           ORDER BY created,id`,
-          JSON.stringify(scopes(u)),
-        )
-        .all()
-    ).results.map(db.decode);
+    const jobs = await pendingJobs(db, scopes(u));
     const rosters = new Map();
-    const hasAlternative = async (job, location, healthyOnly = false) => {
+    const eligible = (job, node) =>
+      compatible(job, node) && matchingProfile(job.requirements, node.inventory);
+    const roster = async (job) => {
       if (!rosters.has(job.scope)) rosters.set(job.scope, await fleet(db, job.scope, now));
-      return rosters
-        .get(job.scope)
-        .some(
-          (n) =>
-            n.id !== u.id &&
-            n.status === 'idle' &&
-            (!location || n.location === location) &&
-            compatible(job, n) &&
-            n.inventory &&
-            (!healthyOnly || !n.inventory.recovering) &&
-            matchingProfile(job.requirements, n.inventory),
-        );
+      return rosters.get(job.scope);
     };
     const here = {
       ...u,
       seen: now,
       environment: hello.environment,
-      inventory: recovering ? { ...hello, recovering: true } : hello,
+      inventory: { ...hello, ...hints },
     };
+    const hasCapacity = capacityFor(here, roster, eligible, jobs, now);
     const busy = (n) =>
       jobs.some((j) => Object.values(j.leases).some((l) => l.until > now && l.runner === n.id));
     if (busy(u)) return null;
-    // Keep FIFO for the first slot; additional verification slots yield to
-    // eligible contest work instead of monopolizing a small local fleet.
-    const extra = (j) => Number(j.kind === 'verification' && runningPoints(j, now) > 0);
-    jobs.sort((a, b) => extra(a) - extra(b));
+    await orderQueue(jobs, now, here, warm, roster, eligible);
     for (const j of jobs) {
       const verifying = j.kind === 'verification';
-      if (!compatible(j, u) || !matchingProfile(j.requirements, hello)) continue;
+      const measuring = j.kind === 'experiment';
+      if (measuring && j.deadline <= now) {
+        j.state = 'cancelled';
+        j.leases = {};
+        await db.save(j);
+        continue;
+      }
+      if (!eligible(j, here)) continue;
       const preferred =
         now - j.created < 30000
           ? { preferCloud: 'cloud', preferLocal: 'local' }[j.requirements.policy]
           : null;
-      if (preferred && preferred !== u.location && (await hasAlternative(j, preferred))) continue;
+      if (preferred && preferred !== u.location && (await hasCapacity(j, preferred))) continue;
       let index = verifying
         ? nextVerificationIndex(j, now)
         : Array.from({ length: j.total }, (_, i) => i).find((i) => !j.parts[i] && !live(j, i, now));
       if (index === undefined) continue;
       const r = j.requirements;
+      const demand = constrained(hints) && spareDemand(j, index, now);
+      // Spare capacity normally means idle peers. Only a pressured, slow
+      // runner can also yield one cold point to the same submission in flight.
+      if (demand) {
+        const avoidBuild =
+          grace && !!hints.pressure && demand === 1 && j.total === 2 && Object.keys(j.attempts).length === 1;
+        if (await hasCapacity(j, 'local', { healthyOnly: true, reserve: demand, avoidBuild })) continue;
+      } else if (grace && (await fasterTailPeer(j, index, jobs, now, here, roster, eligible)))
+        return tailGrace;
       if (
-        recovering &&
+        hints.recovering &&
         !j.attempts[index] &&
         r.timeMs > shortSeconds * 1000 &&
         !r.node &&
@@ -254,7 +287,7 @@ async function execute(db, u, op, input, { shortLease, recovering, read, putRepo
       ) {
         // When the healthy slots are already occupied, one successful case is
         // enough of a link check. Don't serialize every quick case ahead of a long one.
-        const canYield = now - j.created < 12000 && (await hasAlternative(j, preferred, true));
+        const canYield = now - j.created < 12000 && (await hasCapacity(j, preferred, { healthyOnly: true }));
         if (canYield || !Object.values(j.parts).some((part) => part.runner === u.id)) {
           const quick = await quickCase(db, j, now);
           if (quick !== undefined) index = quick;
@@ -271,39 +304,53 @@ async function execute(db, u, op, input, { shortLease, recovering, read, putRepo
         await db.save(j);
         continue;
       }
-      // Give another ready runner one poll cycle before the failed owner consumes a retry.
       const previous = j.leases[index];
-      if (previous?.runner === u.id && now - previous.until < 12000 && (await hasAlternative(j, preferred)))
-        continue;
+      if (previous && (await yieldRetry(j, previous, now, here, preferred, hasCapacity))) continue;
+      const step = measuring ? experimentStep(j, index) : null;
       const v = verifying ? j : await db.get('version', j.version),
-        sourceHash = verifying && index >= j.tiers.length ? j.wrong : j.source,
+        sourceHash = step ? j.sources[step.side] : verifying && index >= j.tiers.length ? j.wrong : j.source,
         [p, source] = await Promise.all([read(v.hash), read(sourceHash)]);
       const test = await materialize(
         db,
-        verifying ? verificationCase(p, index) : casesFor(p, j.stage)[index],
+        verifying
+          ? verificationCase(p, index)
+          : step
+            ? casesFor(p, 'official')[step.point]
+            : casesFor(p, j.stage)[index],
       );
       const resume = j.checks?.[index] ? await db.read(j.checks[index].hash) : undefined;
       const { cases, shards, ...problem } = p;
+      if (measuring) problem.repeat = 1;
       const started = Date.now();
+      if (measuring && j.deadline <= started) continue;
       const fast = shortLease && u.location === 'local';
       here.seen = started;
       const lease = {
         runner: u.id,
         token: secret(),
         started,
-        ...(fast ? { leaseSeconds: shortSeconds } : {}),
-        until: started + (fast ? shortSeconds : defaultSeconds) * 1000,
+        ...(fast ? { leaseSeconds: shortSeconds, ...retryContext(j, index, u.id) } : {}),
+        until: Math.min(j.deadline ?? Infinity, started + (fast ? shortSeconds : defaultSeconds) * 1000),
         environment: hello.environment,
       };
+      if (!verifying && previous) recordHandoff(j, previous, u.id);
       j.leases[index] = lease;
+      // Freeze queue time in the same write as the first lease. A later
+      // retry must not invent a first claim for legacy running records.
+      if (j.kind === 'job' && j.state === 'queued' && !Object.keys(j.attempts).length)
+        j.queueMs = Math.max(0, started - j.created);
+      delete j.queueTurn;
+      if (!verifying) j.lastClaimedAt = started;
+      if (j.watch) j.watch.since ??= started;
       j.attempts[index] = (j.attempts[index] || 0) + 1;
       j.state = 'running';
-      await db.save(j, here);
+      await db.save(j, here, ...carryTurn(jobs, j, started));
       return {
         job: j.id,
         index,
         token: lease.token,
         ...(fast ? { leaseSeconds: lease.leaseSeconds } : {}),
+        ...(fast ? pythonCheck(j, index, hello.environment) : {}),
         problem,
         test,
         resume,
@@ -312,20 +359,29 @@ async function execute(db, u, op, input, { shortLease, recovering, read, putRepo
         stage: j.stage,
       };
     }
-    if (!u.seen || now - u.seen > 15000 || !!u.inventory?.recovering !== recovering) await db.save(here);
+    if (
+      !u.seen ||
+      now - u.seen > 15000 ||
+      u.inventory?.recovering !== hints.recovering ||
+      u.inventory?.pressure !== hints.pressure ||
+      JSON.stringify(u.inventory?.startup) !== JSON.stringify(hints.startup) ||
+      u.environment !== hello.environment
+    )
+      await db.save(here);
     return null;
   }
   const a = (op === 'result' ? token.extend({ report }) : op === 'checkpoint' ? checkpoint : token).parse(
     input,
   );
   const work = await db
-    .sql("SELECT * FROM records WHERE id=? AND kind IN ('job','verification')", a.job)
+    .sql("SELECT * FROM records WHERE id=? AND kind IN ('job','verification','experiment')", a.job)
     .first();
   ensure(work, '记录不存在', 404);
   const j = db.decode(work),
     lease = j.leases[a.index];
   ensure(
     active(j) &&
+      (j.deadline == null || j.deadline > Date.now()) &&
       scopes(u).includes(j.scope) &&
       lease?.runner === u.id &&
       lease.token === a.token &&
@@ -334,7 +390,10 @@ async function execute(db, u, op, input, { shortLease, recovering, read, putRepo
     409,
   );
   if (op === 'heartbeat') {
-    lease.until = Date.now() + (lease.leaseSeconds ?? defaultSeconds) * 1000;
+    lease.until = Math.min(
+      j.deadline ?? Infinity,
+      Date.now() + (lease.leaseSeconds ?? defaultSeconds) * 1000,
+    );
     await db.save(j);
     return { until: lease.until };
   }
@@ -352,6 +411,7 @@ async function execute(db, u, op, input, { shortLease, recovering, read, putRepo
     );
     j.checks ??= {};
     j.checks[a.index] = { step, ms, cpu, memory, hash: await db.put({ step, state, ms, cpu, memory }) };
+    if (j.watch) j.watch.since = Date.now();
     ensure(lease.until > Date.now(), '租约已失效', 409);
     await db.save(j);
     return { step };
@@ -359,14 +419,24 @@ async function execute(db, u, op, input, { shortLease, recovering, read, putRepo
   ensure(op === 'result', '未知节点操作', 404);
   delete j.leases[a.index];
   const r = a.report;
+  const startupTimeout = recordStartupTimeout(j, u.id, r);
   if (r.status === 'infra' && j.attempts[a.index] < 3) {
     // Expired marker only: no token, no capacity reservation, no case or source data.
     j.leases[a.index] = { runner: u.id, until: now };
+    if (
+      startupTimeout &&
+      lease.leaseSeconds === shortSeconds &&
+      (j.attempts[a.index] === 1 || lease.firstInfra)
+    )
+      j.leases[a.index].startupTimeout = true;
+    if (lease.firstInfra) j.leases[a.index].firstInfra = lease.firstInfra;
     await db.save(j);
     return { retry: true };
   }
-  if (j.kind === 'verification') {
-    recordVerification(j, a.index, r);
+  if (j.watch) j.watch.since = now;
+  if (j.kind === 'verification' || j.kind === 'experiment') {
+    if (j.kind === 'experiment') recordExperiment(j, a.index, r);
+    else recordVerification(j, a.index, r);
     ensure(lease.until > Date.now(), '租约已失效', 409);
     await db.save(j);
     return { state: j.state };
@@ -396,7 +466,7 @@ async function execute(db, u, op, input, { shortLease, recovering, read, putRepo
       cases.map((_, i) => j.parts[i]),
       p.objectives,
     );
-    Object.assign(j, summary, { state: 'done', finished: now });
+    Object.assign(j, summary, { state: 'done', finished: now, execution: executionSummary(j) });
     if (j.stage === 'final')
       j.validation = Object.fromEntries(
         ['final', 'general'].map((t) => [
@@ -414,8 +484,26 @@ async function execute(db, u, op, input, { shortLease, recovering, read, putRepo
   return { state: j.state };
 }
 export function visibleJob(j, u) {
-  const { leases, parts, attempts, requirements, source, groups, validation, checks, ...out } = j;
+  const {
+    leases,
+    parts,
+    attempts,
+    requirements,
+    source,
+    groups,
+    validation,
+    checks,
+    lastClaimedAt,
+    queueTurn,
+    queueMs,
+    startupTimeouts,
+    watch,
+    handoffs,
+    execution,
+    ...out
+  } = j;
   const admin = u.role === 'admin';
+  if (execution && (admin || j.owner === u.id)) out.execution = execution;
   if (admin || j.stage === 'dev' || (requirements.feedback === 'group' && j.stage === 'official'))
     out.groups = groups;
   if (admin) out.validation = validation;

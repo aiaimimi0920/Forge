@@ -5,6 +5,10 @@ import statistics
 
 from .sandbox import DEFAULT, Failure, Sandbox, run
 
+# Process-local payload budget, including room for one 16 MiB binary in base64.
+CACHE_ENTRIES = 4
+CACHE_BYTES = 24 * 1024 * 1024
+
 
 def libraries(p, language):
     names = []
@@ -18,6 +22,15 @@ def libraries(p, language):
             raise Failure("infra", "invalid prebuilt library declaration")
         names.append(match[1])
     return names
+
+
+def executable(p, src, files, binary):
+    return dict(
+        files=files if src["language"] == "python" else {},
+        binary=binary,
+        params=src.get("params", {}),
+        timeMs=p.get("timeMs", 3000),
+    )
 
 
 def build(image, p, src):
@@ -36,12 +49,41 @@ def build(image, p, src):
         raise
     if not result["ok"]:
         raise Failure("compile", result["error"])
-    return dict(
-        files=files if language == "python" else {},
-        binary=result["binary"],
-        params=src.get("params", {}),
-        timeMs=p.get("timeMs", 3000),
-    )
+    return executable(p, src, files, result["binary"])
+
+
+def cache_size(key, exe):
+    # Guest binaries are ASCII base64. Don't copy them into another JSON buffer.
+    metadata = json.dumps([key, exe["files"], exe["params"], exe["timeMs"]], ensure_ascii=True)
+    return len(exe["binary"]) + len(metadata)
+
+
+def cached_build(image, p, source, cache, key, python_checked=False):
+    if cache is None or key is None:
+        return build(image, p, source)
+    if key in cache:
+        # Each runner processes one claim at a time. Dict order tracks last use.
+        exe = cache.pop(key)
+        cache[key] = exe
+        return dict(exe, params=source.get("params", {}))
+
+    if python_checked and source["language"] == "python":
+        # Python's build only checked syntax. Reconstruct from this claim and
+        # do not promote a peer's check to the local cross-submission cache.
+        files = {**source["files"], **p.get("sdk", {}).get("python", {})}
+        return executable(p, source, files, "")
+    exe = build(image, p, source)
+    # Runtime parameters belong to a single claim, not to the resident build.
+    resident = dict(exe, params={})
+    size = cache_size(key, resident)
+    if size > CACHE_BYTES:
+        return exe
+    used = sum(cache_size(k, value) for k, value in cache.items())
+    while len(cache) >= CACHE_ENTRIES or used + size > CACHE_BYTES:
+        oldest = next(iter(cache))
+        used -= cache_size(oldest, cache.pop(oldest))
+    cache[key] = resident
+    return exe
 
 
 def verdict(raw):
@@ -63,6 +105,14 @@ def verdict(raw):
 
 
 def dialogue(image, executable, test, checker, memory, seconds):
+    def referee_reply(ref):
+        try:
+            return ref.receive()
+        except Failure as e:
+            if e.status == "timeout":
+                raise Failure("infra", "referee time limit exceeded") from e
+            raise
+
     # Only the isolated referee receives the private case, never future events.
     with Sandbox(
         image,
@@ -71,7 +121,7 @@ def dialogue(image, executable, test, checker, memory, seconds):
         seconds + 15,
     ) as ref:
         ref.send(json.dumps(test))
-        message = json.loads(ref.receive()["line"])
+        message = json.loads(referee_reply(ref)["line"])
         with Sandbox(image, dict(mode="talk", **executable), memory, seconds) as player:
             for _ in range(100000):
                 if "send" not in message:
@@ -79,13 +129,13 @@ def dialogue(image, executable, test, checker, memory, seconds):
                     player.send(None)
                     stats = player.receive()
                     ref.send(None)
-                    ref.receive()
+                    referee_reply(ref)
                     return stats, score, metrics
                 if not isinstance(message["send"], str) or "\n" in message["send"]:
                     raise Failure("infra", "bad referee frame")
                 player.send(message["send"])
                 ref.send(player.receive()["line"])
-                message = json.loads(ref.receive()["line"])
+                message = json.loads(referee_reply(ref)["line"])
             raise Failure("infra", "turn limit")
 
 
@@ -174,15 +224,19 @@ def once(image, executable, p, test, resume=None, save=None):
     return stats, score, metrics
 
 
-def evaluate(p, test, source, image=DEFAULT, cache=None, cache_key=None, resume=None, save=None):
+def evaluate(
+    p,
+    test,
+    source,
+    image=DEFAULT,
+    cache=None,
+    cache_key=None,
+    resume=None,
+    save=None,
+    python_checked=False,
+):
     try:
-        if cache is not None and cache_key in cache:
-            exe = cache[cache_key]
-        else:
-            exe = build(image, p, source)
-            if cache is not None and cache_key is not None:
-                cache.clear()
-                cache[cache_key] = exe
+        exe = cached_build(image, p, source, cache, cache_key, python_checked)
         if p["type"] == "benchmark":
             once(image, exe, p, test)
         runs = [once(image, exe, p, test, resume, save) for _ in range(p.get("repeat", 1))]

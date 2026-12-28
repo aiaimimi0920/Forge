@@ -42,7 +42,7 @@ export async function prepareBrowser(t, context) {
     db.create('identity', rows.find((r) => r.kind === 'project').id, {
       name: 'Fixture runner',
       seen: Date.now(),
-      inventory: { recovering: true },
+      inventory: { recovering: true, pressure: 'io', startup: { count: 3, averageMs: 4300, delayed: true } },
       role: 'runner',
       location: 'local',
       trusted: true,

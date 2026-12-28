@@ -71,6 +71,7 @@ export function modal(title, html, submit, label = '确认') {
     form = $('form'),
     save = $('#save');
   $('#title').textContent = title;
+  $('#close').onclick = $('#back').onclick = () => d.close();
   $('#fields').innerHTML = html;
   d.scrollTop = 0;
   $('#issue').textContent = '';
@@ -94,18 +95,10 @@ export function modal(title, html, submit, label = '确认') {
     }
   };
 }
-$('#close').onclick = $('#back').onclick = () => $('dialog').close();
 export function download(name, obj) {
   const a = document.createElement('a');
   a.download = name;
   a.href = URL.createObjectURL(new Blob([json(obj)], { type: 'application/json' }));
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
-}
-export function diff(left, right) {
-  const a = left.split('\n'),
-    b = right.split('\n');
-  return Array.from({ length: Math.max(a.length, b.length) }, (_, i) =>
-    a[i] === b[i] ? '  ' + (a[i] || '') : '− ' + (a[i] ?? '') + '\n+ ' + (b[i] ?? ''),
-  ).join('\n');
 }

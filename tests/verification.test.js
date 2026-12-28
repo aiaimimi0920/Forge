@@ -92,6 +92,92 @@ async function fixture(t, changes = {}, split = false) {
   };
 }
 
+test('slow startup keeps parallel reference work but yields the final point and serial wrong probe', async (t) => {
+  const { db, api, start, local, peer, claim, result } = await fixture(t);
+  const slow = async () =>
+    runner(db, await db.get('identity', local.id), 'claim', hello, true, false, '4000:4000');
+  assert.equal(await claim(peer), null);
+  const { id } = await api('verifydraft', { ...start, wrong });
+  for (let i = 0; i < cases.length - 1; i++) await result(await slow());
+  assert.equal(await slow(), null);
+  await result(await claim(peer), {}, peer);
+  assert.equal(await slow(), null);
+  const probe = await claim(peer);
+  assert.equal(probe.index, cases.length);
+  assert.equal(await slow(), null);
+  await result(probe, { status: 'wrong' }, peer);
+  assert.equal((await api('verification', { id })).state, 'done');
+});
+
+test('only an admin can fork a verified revision into a private, pinned, repeatable draft', async (t) => {
+  const { api, db, start, local, peer, cloud, untrusted, claim, result, project } = await fixture(
+    t,
+    { public: true },
+    true,
+  );
+  const id = start.id;
+  const preview = () => api('timingnodes', { id }, admin);
+  await assert.rejects(api('timingnodes', { id }), { status: 403 });
+  await assert.rejects(preview(), { status: 409 });
+  await api('verifydraft', start);
+  await assert.rejects(preview(), { status: 409 });
+  for (const point of cases) await result(await claim());
+  for (const n of [cloud, untrusted]) assert.equal(await claim(n), null);
+  const original = await api('edit', { id });
+  const { rev, nodes, points } = await preview();
+  assert.equal(points, cases.length);
+  assert.deepEqual(
+    nodes.map((n) => n.id),
+    [local.id],
+  );
+  const data = { id, rev, node: local.id, title: 'Timing', repeat: 5 };
+  const copy = (patch) => api('timingdraft', { ...data, ...patch }, admin);
+  await assert.rejects(api('timingdraft', data), { status: 403 });
+  await assert.rejects(copy({ rev: rev + 1 }), { status: 409 });
+  for (const node of [cloud, untrusted, peer]) await assert.rejects(copy({ node: node.id }), { status: 409 });
+  for (const repeat of [2, 11, 3.5]) await assert.rejects(copy({ repeat }), /repeat/);
+  const n = await db.get('identity', local.id);
+  await db.save({ ...n, paused: true });
+  await assert.rejects(copy(), { status: 409 });
+  await db.save({ ...(await db.get('identity', local.id)), paused: false });
+  const created = await copy();
+  assert.deepEqual(await api('edit', { id }), original);
+  assert.equal((await db.list('draft', project.id)).length, 2);
+  assert.equal((await db.list('version', project.id)).length, 0);
+  await assert.rejects(api('edit', { id: created.id }), { status: 403 });
+  const fork = await api('edit', { id: created.id }, admin);
+  assert.equal(fork.report, undefined);
+  assert.deepEqual(fork.problem, {
+    ...original.problem,
+    public: false,
+    title: data.title,
+    repeat: 5,
+    policy: 'dedicated',
+    node: local.id,
+  });
+  const version = await api('publish', created, admin);
+  const arena = await api('arena', { title: data.title, version: version.id }, admin);
+  for (let i = 0; i < 2; i++) {
+    await api('submit', { arena: arena.id, ...reference });
+    assert.equal(await claim(peer), null);
+    for (const jitter of [1, 4]) {
+      const task = await claim();
+      assert.equal(task.problem.repeat, 5);
+      assert.equal(task.test.tier, 'official');
+      await result(task, { metrics: { jitter: jitter + i } });
+    }
+  }
+  const [a, b] = await db.list('job', project.id);
+  const timing = await api('timing', { base: a.id, candidate: b.id });
+  assert.deepEqual(timing, {
+    placement: 'same',
+    pinned: true,
+    warmup: false,
+    repeat: 5,
+    jitter: { base: 3, candidate: 4 },
+  });
+});
+
 test('sharded reference then negative control: no cloud, no duplicate lease, no contest visibility', async (t) => {
   const { api, db, objects, project, local, peer, cloud, untrusted, start, claim, result } = await fixture(
     t,

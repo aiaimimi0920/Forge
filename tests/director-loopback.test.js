@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import worker from '../server/index.js';
-import { drive } from '../tools/director.js';
+import { check, drive } from '../tools/director.js';
 import { setup } from './database.js';
 
 const forge = 'https://forge.invalid',
@@ -11,7 +11,7 @@ const model = 'gpt-6.3-astra';
 const files = (i) => ({ 'main.py': '# candidate ' + i + '\nprint(int(input()) * 2)' });
 const routes = ['/v1/models', '/v1/responses/input_tokens', '/v1/responses'];
 
-async function fixture(t, { lose, ...overrides } = {}) {
+async function fixture(t, { lose, models = ['gpt-6.1-sol', model], ...overrides } = {}) {
   // Block all network access, including any unexpected request during fixture setup.
   let transport;
   t.mock.method(globalThis, 'fetch', (...args) => {
@@ -103,10 +103,11 @@ async function fixture(t, { lose, ...overrides } = {}) {
     assert(url === origin + pathname);
     assert.equal(init.redirect, 'error');
     if (origin === forge) {
-      assert(['/api/tick', '/api/proposal'].includes(pathname));
+      assert(['/api/tick', '/api/proposal', '/api/researchcheck'].includes(pathname));
       assert(init.headers.Authorization === 'Bearer ' + director.token);
       const res = await worker.fetch(new Request(url, init), env);
       assert.equal(res.status, 200, pathname);
+      if (pathname === '/api/researchcheck') return res;
       if (pathname === '/api/tick') {
         const turn = await res.clone().json();
         if (turn.state === 'generate') ticket = turn.token;
@@ -125,7 +126,7 @@ async function fixture(t, { lose, ...overrides } = {}) {
     calls.push(pathname);
     if (pathname === routes[0]) {
       assert(init.body === undefined);
-      return Response.json({ data: [{ id: 'gpt-6.1-sol' }, { id: model }] });
+      return Response.json({ data: models.map((id) => ({ id })) });
     }
     for (const value of [
       ticket,
@@ -196,6 +197,83 @@ async function fixture(t, { lose, ...overrides } = {}) {
   };
 }
 
+test('read-only check resolves the roster once, without a ticket or prompt', async (t) => {
+  const f = await fixture(t),
+    before = await f.saved();
+  const report = await check(f.id);
+  assert.deepEqual(report.issues, []);
+  assert.equal(report.next, 0);
+  assert.deepEqual(
+    report.slots.map((x) => x.selection.model),
+    [model, model],
+  );
+  assert.equal(report.slots[0].selection.rate.output, 2000000);
+  for (const value of [
+    process.env.FORGE_KEY,
+    process.env.FORGE_RESEARCH_KEY,
+    f.agents[0].id,
+    'Double the input',
+    'hidden-',
+  ])
+    assert(!JSON.stringify(report).includes(value));
+  assert.deepEqual(await f.saved(), before);
+  await f.admin('pause', { id: f.id });
+  assert.deepEqual((await check(f.id)).issues, ['任务已暂停']);
+  assert.deepEqual(f.calls, [routes[0]]);
+});
+
+test('default service check makes no provider request or model availability claim', async (t) => {
+  const f = await fixture(t),
+    before = await f.saved();
+  delete process.env.FORGE_PROVIDER;
+  const report = await check(f.id);
+  assert.match(report.slots[0].selection.status, /未验证/);
+  assert.deepEqual(f.calls, []);
+  assert.deepEqual(await f.saved(), before);
+});
+
+for (const [env, reason, reads] of [
+  [{ FORGE_ALLOW_RESEARCH: 'no' }, /未授权/, 0],
+  [{ FORGE_PROVIDER: 'respones' }, /FORGE_PROVIDER/, 0],
+  [{ FORGE_RESEARCH_URL: forge }, /单独配置/, 0],
+  [{ FORGE_RATES: 'private-invalid' }, /^Error: FORGE_RATES 需要 JSON 费率表$/, 0],
+  [{ FORGE_RATES: '{}' }, /缺少所选模型的费率/, 1],
+  [{ FORGE_RATES: JSON.stringify({ [model]: { input: 1, output: 0 } }) }, /费率无效/, 1],
+  [{ FORGE_RATES: JSON.stringify({ [model]: { input: 0, output: 4000000 } }) }, /单轮预算/, 1],
+])
+  test(`director rejects ${reason} before reserving`, async (t) => {
+    const f = await fixture(t),
+      before = await f.saved();
+    Object.assign(process.env, env);
+    await assert.rejects(f.next, reason);
+    assert.deepEqual(f.calls, routes.slice(0, reads));
+    assert.deepEqual(await f.saved(), before);
+  });
+
+test('an empty catalog does not trigger a probe or reserve a ticket', async (t) => {
+  const f = await fixture(t, { models: [] }),
+    before = await f.saved();
+  await assert.rejects(f.next, /模型目录/);
+  assert.deepEqual(f.calls, [routes[0]]);
+  assert.deepEqual(await f.saved(), before);
+});
+
+test('a failed next-round preflight settles the previous result exactly once and can resume', async (t) => {
+  const f = await fixture(t);
+  await f.score((await f.next()).job, 'official', 1);
+  process.env.FORGE_ALLOW_RESEARCH = 'no';
+  await assert.rejects(f.next, /未授权/);
+  const saved = await f.saved();
+  assert.deepEqual([saved.history.length, saved.spentTokens, saved.spentMicros], [1, 30, 50]);
+  assert.equal(saved.reservation, undefined);
+  await assert.rejects(f.next, /未授权/);
+  assert.deepEqual(await f.saved(), saved);
+  process.env.FORGE_ALLOW_RESEARCH = 'yes';
+  await f.next();
+  assert.deepEqual(f.calls, routes.concat(routes));
+  assert.equal(f.prompts[1].profile.id, f.agents[1].id);
+});
+
 test('director: independent feedback, two-parent collaboration, final and generalization', async (t) => {
   const f = await fixture(t),
     jobs = [];
@@ -209,7 +287,16 @@ test('director: independent feedback, two-parent collaboration, final and genera
       p.cases.map((c) => c.tier),
       ['sample', 'dev'],
     );
-    assert(!('token' in p || 'checker' in p || 'state' in p));
+    assert(
+      !(
+        'token' in p ||
+        'checker' in p ||
+        'state' in p ||
+        'reservation' in p ||
+        'usage' in p ||
+        'meterVersion' in p
+      ),
+    );
     const own = jobs.flatMap((id, j) => (j % 2 === i % 2 ? [j] : []));
     assert.deepEqual(
       p.recent.map((r) => [r.id, r.note, r.scores.score]),
@@ -233,6 +320,17 @@ test('director: independent feedback, two-parent collaboration, final and genera
   assert.deepEqual(await f.next(), { state: 'done', reason: 'limit' });
   const saved = await f.saved();
   assert.deepEqual([saved.spentTokens, saved.spentMicros, saved.analysis.best.id], [150, 250, jobs[4]]);
+  assert.equal(saved.reservation, undefined);
+  assert.deepEqual(
+    saved.usage,
+    jobs.map((_, i) => ({
+      round: i + 1,
+      agent: f.agents[i % 2].id,
+      tokens: 30,
+      micros: 50,
+      meter: { model, inputTokens: 10, outputTokens: 20, rate: { input: 1_000_000, output: 2_000_000 } },
+    })),
+  );
   assert.deepEqual(
     new Set((await f.admin('lineage', { id: jobs[4] })).nodes.map((n) => n.id)),
     new Set(jobs),
@@ -328,10 +426,20 @@ test('director: lost generation keeps the reservation and expires unknown withou
   const f = await fixture(t, { lose: 'generation' });
   await assert.rejects(f.next, /lost generation receipt/);
   assert.deepEqual(await f.next(), { state: 'inflight' });
+  const held = await f.saved();
+  assert.deepEqual((await check(f.id)).issues, ['已有在途生成许可']);
+  assert.equal(held.ticket, undefined);
+  assert.equal(held.usage, undefined);
+  assert.deepEqual(Object.keys(held.reservation).sort(), ['agent', 'micros', 'tokens', 'until']);
+  assert.ok(held.reservation.until > Date.now());
+  await f.admin('pause', { id: f.id });
+  assert.deepEqual((await f.saved()).reservation, held.reservation);
+  await f.admin('resume', { id: f.id });
   f.expire();
   assert.deepEqual(await f.next(), { state: 'done', reason: 'unknown' });
   const saved = await f.saved();
   assert.deepEqual([saved.spentTokens, saved.spentMicros, saved.jobs], [45, 60, []]);
+  assert.deepEqual(saved.reservation, { agent: f.agents[0].id, tokens: 45, micros: 60 });
   assert.deepEqual(f.calls, routes);
   assert.deepEqual(f.proposals, []);
 });
@@ -347,6 +455,7 @@ for (const terminal of ['deadline', 'freeze', 'stop']) {
     const saved = await f.saved();
     assert.equal(saved.state, terminal === 'stop' ? 'cancelled' : 'done');
     assert.equal(saved.reason, 'unknown');
+    assert.deepEqual(saved.reservation, { agent: f.agents[0].id, tokens: 45, micros: 60 });
     assert.deepEqual([saved.spentTokens, saved.spentMicros, saved.jobs], [45, 60, []]);
     assert.deepEqual(f.calls, routes);
   });
@@ -365,6 +474,8 @@ test('director: lost proposal receipt does not enqueue or bill twice', async (t)
   assert.deepEqual(await f.next(), { state: 'waiting' });
   const saved = await f.saved();
   assert.deepEqual([saved.spentTokens, saved.spentMicros, saved.jobs.length], [30, 50, 1]);
+  assert.equal(saved.usage.length, 1);
+  assert.equal(saved.reservation, undefined);
   await f.score(saved.jobs[0], 'official', 1);
   assert.deepEqual(await f.next(), { state: 'done', reason: 'limit' });
   assert.deepEqual(f.calls, routes);

@@ -6,7 +6,7 @@ import { coverageReview } from './coverage.js';
 export function review(p, report = '') {
   return `<div class="review">${description(p)}
     <p><b>${p.public ? '允许公开题面与样例' : '仅项目内可见'}</b> · ${p.cases.length} 个测试点 · 发布后此版本不可修改</p>
-    ${report}${coverageReview(p.cases, !!report)}${p.cases.map(caseView).join('')}${raw('完整定义（含私有数据）', p)}</div>`;
+    ${report}${coverageReview(p.cases, !!report, p)}${p.cases.map(caseView).join('')}${raw('完整定义（含私有数据）', p)}</div>`;
 }
 
 export const simple = (p) =>

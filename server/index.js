@@ -94,6 +94,9 @@ async function route(req, env) {
         data,
         req.headers.get('X-Forge-Lease') === 'short',
         req.headers.get('X-Forge-Link') === 'recovering',
+        req.headers.get('X-Forge-Startup'),
+        req.headers.get('X-Forge-Pressure'),
+        req.headers.get('X-Forge-Warm'),
       ),
     );
   ensure(u.role !== 'runner');
@@ -116,7 +119,19 @@ async function route(req, env) {
     )
   )
     return Response.json(await cloud(db, u, op, data));
-  if (['research', 'tick', 'proposal', 'pause', 'resume', 'stop'].includes(op))
+  if (
+    [
+      'research',
+      'researchcheck',
+      'researchstatus',
+      'directorsession',
+      'tick',
+      'proposal',
+      'pause',
+      'resume',
+      'stop',
+    ].includes(op)
+  )
     return Response.json(await research(db, u, op, data));
   return Response.json(await arenaApi(db, u, op, data));
 }

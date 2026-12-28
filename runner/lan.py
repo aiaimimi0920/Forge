@@ -12,14 +12,14 @@ import sys
 import threading
 import time
 from contextlib import contextmanager
-from functools import partial
+from functools import cache, partial
 from http.client import HTTPException
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 
 from .__main__ import LanSession, api, work
 from .judge import evaluate
-from .sandbox import docker_command, docker_env
+from .sandbox import docker_command, docker_env, timings
 
 
 class Engine:
@@ -116,13 +116,20 @@ class Engine:
                     proc.terminate()
 
 
-def smoke(image):
-    result = evaluate(
-        {"type": "standard", "timeMs": 3000, "memoryMB": 128},
-        {"input": "6", "expected": "36"},
-        {"language": "python", "files": {"main.py": "print(int(input()) ** 2)"}},
-        image,
-    )
+def smoke(image, *, trace=None):
+    if trace is None:
+        trace = []
+    token = timings.set(trace)
+    try:
+        result = evaluate(
+            {"type": "standard", "timeMs": 3000, "memoryMB": 128},
+            {"input": "6", "expected": "36"},
+            {"language": "python", "files": {"main.py": "print(int(input()) ** 2)"}},
+            image,
+        )
+    finally:
+        timings.reset(token)
+    print(json.dumps(dict(sandboxes=trace, guestMs=result["ms"])), flush=True)
     if result["status"] != "ok" or result["score"] != 1:
         raise RuntimeError("sandbox probe: " + result["status"])
     print("sandbox verified", flush=True)
@@ -154,19 +161,132 @@ def invoke(op, data, *, session=None):
         raise failure from None
 
 
+def psi_average(resource, scope):
+    # Linux reports percentages. CPU full is not a system-wide contention signal.
+    with (Path("/proc/pressure") / resource).open(encoding="ascii") as stream:
+        for line in stream:
+            match = re.fullmatch(
+                rf"{scope} avg10=(\d{{1,3}}\.\d{{2}}) avg60=\d+\.\d+ avg300=\d+\.\d+ total=\d+",
+                line.strip(),
+            )
+            if match and (value := float(match[1])) <= 100:
+                return value
+    return None
+
+
+def linux_pressure():
+    for resource, scope, threshold in (
+        ("memory", "full", 5),
+        ("io", "full", 20),
+        ("cpu", "some", 50),
+    ):
+        try:
+            value = psi_average(resource, scope)
+        except (OSError, UnicodeError):
+            continue  # PSI can be disabled or unavailable for only one resource.
+        if value is not None and value >= threshold:
+            return resource
+    return None
+
+
+@cache
+def _windows_api():
+    import ctypes as c
+    from ctypes import wintypes as w
+
+    class MemoryStatus(c.Structure):
+        _fields_ = [
+            ("length", w.DWORD),
+            ("load", w.DWORD),
+            ("total", c.c_uint64),
+            ("available", c.c_uint64),
+            ("remaining", c.c_uint64 * 5),
+        ]
+
+    kernel = c.WinDLL("kernel32", use_last_error=True)
+    kernel.GlobalMemoryStatusEx.argtypes = (c.POINTER(MemoryStatus),)
+    kernel.GlobalMemoryStatusEx.restype = w.BOOL
+    kernel.GetSystemTimes.argtypes = (c.POINTER(w.FILETIME),) * 3
+    kernel.GetSystemTimes.restype = w.BOOL
+    return kernel, MemoryStatus
+
+
+def windows_sample():
+    import ctypes as c
+    from ctypes import wintypes as w
+
+    kernel, memory_type = _windows_api()
+    memory = memory_type(length=c.sizeof(memory_type))
+    counters = [w.FILETIME() for _ in range(3)]
+    if not kernel.GlobalMemoryStatusEx(c.byref(memory)) or not kernel.GetSystemTimes(
+        *(c.byref(value) for value in counters)
+    ):
+        raise c.WinError(c.get_last_error())
+    idle, system, user = [(v.dwHighDateTime << 32) | v.dwLowDateTime for v in counters]
+    return memory.available, idle, system + user  # Kernel time already includes idle.
+
+
+class WindowsPressure:
+    def __init__(self):
+        self.previous = None
+        self.cpu = None
+
+    def __call__(self):
+        try:
+            available, idle, total = windows_sample()
+        except (OSError, ImportError, AttributeError):
+            self.previous = None
+            self.cpu = None
+            return None
+        now = time.monotonic()
+        memory = "memory" if available < 1536 * 1024 * 1024 else None
+        busy = False
+        if self.previous is not None:
+            at, old_idle, old_total = self.previous
+            age, unused, elapsed = now - at, idle - old_idle, total - old_total
+            # A follow-up claim is not a new CPU measurement. Neither clear
+            # the last reading nor move its deadline on a sub-second poll.
+            if 0 <= age < 2 and 0 <= unused <= elapsed:
+                return memory or self.cpu
+            busy = 2 <= age <= 30 and elapsed > 0 and 0 <= unused * 10 <= elapsed
+        self.previous = (now, idle, total)
+        self.cpu = "cpu" if busy else None
+        return memory or self.cpu
+
+
+def pressure_sensor(engine):
+    # In SSH proxy mode the launcher's load says nothing about the Docker host.
+    if not engine or engine.ssh:
+        return None
+    if sys.platform == "win32":
+        return WindowsPressure()
+    return linux_pressure if sys.platform == "linux" else None
+
+
 def serve(engine, stopped):
-    session = LanSession()
+    session = LanSession(pressure_sensor(engine))
+    token = timings.set(session.startups)
     try:
-        return _serve(engine, stopped, partial(invoke, session=session))
+        return _serve(engine, stopped, partial(invoke, session=session), session.builds)
     finally:
+        timings.reset(token)
         session.close()
 
 
-def _serve(engine, stopped, call):
-    cache = {}
+def idle_delays():
+    # Split only the first wait. Charge the extra engine check and empty
+    # request against the original deadline, not against the next submission.
+    deadline = time.monotonic() + 2
+    yield 0.5
+    yield max(0, deadline - time.monotonic())
+    yield 4
+    yield 8
+
+
+def _serve(engine, stopped, call, cache):
     backoff = 1
-    idle = 9
     while not stopped.is_set():
+        idle = iter(())  # Cold start or recovery: no speculative poll.
         phase = "engine"
         try:
             with engine.ready() as check:
@@ -179,10 +299,9 @@ def _serve(engine, stopped, call):
                     worked = work(call, {"standard": engine.image}, cache)
                     backoff = 1
                     if worked:
-                        idle = 2
+                        idle = idle_delays()
                     else:
-                        stopped.wait(idle)
-                        idle = min(9, idle * 2)
+                        stopped.wait(next(idle, 9))
             break
         except (OSError, subprocess.SubprocessError) as exc:
             failure = exc if isinstance(exc, ServiceFailure) else ServiceFailure(phase, exc)
@@ -238,8 +357,11 @@ def main():
     parser.add_argument("--ssh")
     parser.add_argument("--hostname")
     parser.add_argument("--check", action="store_true")
+    parser.add_argument("--io", action="store_true", help="sample Linux host I/O during --check")
     parser.add_argument("--native-linux", action="store_true")
     args = parser.parse_args()
+    if args.io and not (args.check and args.native_linux and sys.platform == "linux"):
+        parser.error("--io requires --native-linux --check on Linux")
     engine = Engine(args.image, args.ssh, args.hostname, native=args.native_linux)
     for name in ("DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG"):
         os.environ.pop(name, None)
@@ -247,7 +369,20 @@ def main():
     if args.check:
         with engine.ready() as check:
             check()
-            smoke(engine.image)
+            if args.io:
+                from .io_profile import DiskTrace, disk_for
+
+                root = subprocess.check_output(
+                    engine.docker + ["info", "--format", "{{.DockerRootDir}}"],
+                    stdin=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    env=docker_env(),
+                    timeout=10,
+                    text=True,
+                ).strip()
+                smoke(engine.image, trace=DiskTrace(disk_for(root)))
+            else:
+                smoke(engine.image)
             check()
         return 0
     return service(engine) if args.native_linux else supervised(engine)

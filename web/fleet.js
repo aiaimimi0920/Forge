@@ -2,11 +2,14 @@ import { bar, btn, esc, field, modal, short, table } from './ui.js';
 
 const status = { idle: '空闲', busy: '执行中', offline: '离线', paused: '已暂停', untrusted: '未授信' };
 
-function activity({ lease, busy, pollSecondsAgo: age }) {
+function activity({ lease, busy, pollSecondsAgo: age }, jobs) {
   if (lease) {
     const remaining = lease.remainingSeconds;
     const warning = remaining <= (lease.duration === 45 ? 20 : 35) ? '待续约 · ' : '';
-    return `<code>${esc(short(lease.job))} #${esc(lease.index + 1)}</code><br><small>${warning}剩余 ${esc(remaining)} 秒</small>`;
+    const id = short(lease.job);
+    // A lease can also belong to a draft verification, not a submission.
+    const title = jobs.has(lease.job) ? btn('job', id, lease.job, 'link') : esc(id);
+    return `<code>${title} #${esc(lease.index + 1)}</code><br><small>${warning}剩余 ${esc(remaining)} 秒</small>`;
   }
   if (busy) return '其他项目执行中';
   if (age == null) return '尚未轮询';
@@ -21,11 +24,32 @@ function history(recent) {
   return `${esc(recent.passed)} / ${esc(recent.completed)}<br><small>平均 ${esc(average)} · 重派 ${esc(recent.retries)}</small>`;
 }
 
+function startupInfo(n) {
+  const sample = n.inventory?.startup;
+  if (n.status !== 'idle' || !sample) return '';
+  const label = sample.delayed ? '容器启动偏慢' : '容器启动';
+  return `<br><small>${label} · 平均 ${(sample.averageMs / 1000).toFixed(2)} 秒（${esc(sample.count)} 次）</small>`;
+}
+
+function pressureInfo(n) {
+  if (n.status !== 'idle') return '';
+  const resource = { cpu: 'CPU', memory: '内存', io: 'I/O' }[n.inventory?.pressure];
+  return resource ? `<br><small>${esc(resource)} 压力较高</small>` : '';
+}
+
 export function nodeTable(w, projects) {
   const nodes = w.runners || [];
+  const jobs = new Set(w.jobs.map((j) => j.id));
   const name = (id) => projects.find((p) => p.id === id)?.name || short(id);
   return (
-    bar('算力节点 · ' + nodes.filter((n) => n.status === 'idle').length + ' 空闲') +
+    bar(
+      '算力节点 · ' +
+        ['busy', 'idle', 'offline', 'paused', 'untrusted']
+          .map((key) => [key, nodes.filter((n) => n.status === key).length])
+          .filter(([key, count]) => count || key === 'idle' || key === 'busy')
+          .map(([key, count]) => `${count} ${status[key]}`)
+          .join(' · '),
+    ) +
     table(
       ['节点', '状态', '当前租约 / 上次轮询', '通过 / 已评用例', '语言 / 内存上限', '共享范围', '调度'],
       nodes.map((n) => {
@@ -38,7 +62,7 @@ export function nodeTable(w, projects) {
             (n.inventory?.recovering && n.status === 'idle'
               ? '<br><small>通信恢复中 · 短用例优先</small>'
               : ''),
-          activity(n),
+          activity(n, jobs) + pressureInfo(n) + startupInfo(n),
           history(n.recent),
           esc(n.languages.join(' / ')) + '<br><small>' + esc(n.memoryMB) + ' MB</small>',
           !own
@@ -51,6 +75,7 @@ export function nodeTable(w, projects) {
       }),
       '尚无算力节点',
     ) +
+    '<small>节点上报资源压力，或近 2 分钟最近 3 次容器启动中至少 2 次达到 4 秒时，优先让其他空闲本地节点领取。两项均不计入成绩。</small><br>' +
     '<small>统计本项目最近 20 次评测。平均用时从领取到回报，重派次数计入最终回报的节点。旧记录只计用例数。</small>'
   );
 }

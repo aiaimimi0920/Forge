@@ -11,7 +11,7 @@ from urllib.error import HTTPError, URLError
 
 from runner.__main__ import LanHTTPS, LanSession, work
 from runner.lan import Engine, ServiceFailure, invoke, read_key, serve
-from runner.sandbox import cancelled, docker_env
+from runner.sandbox import cancelled, docker_env, timings
 
 IMAGE = "sha256:" + "a" * 64
 
@@ -80,6 +80,78 @@ class SessionTests(unittest.TestCase):
             [c.args[1] for c in heartbeat.request.call_args_list], ["/api/heartbeat", "/api/result"]
         )
 
+    def test_startup_hint_is_bounded_fresh_and_only_sent_on_claim(self, factory, ready):
+        conn = factory.return_value = connection()
+        previous = timings.get()
+
+        def run(engine, stopped, send, cache):
+            def sample(ms, age=0, ok=True, expired=False):
+                timings.get().append(
+                    dict(
+                        ready=ok, startupExpired=expired, startupMs=ms, requestMs=age, cleanupMs=10
+                    )
+                )
+
+            def headers(op="claim"):
+                send(op, {})
+                return conn.request.call_args.kwargs["headers"]
+
+            sample(700, 120000)
+            sample(2000, ok=False)
+            self.assertNotIn("X-forge-startup", headers())
+            sample(600, 6000)
+            sample(4010, 3000)
+            sample(8123, 1000, ok=False, expired=True)
+            sample(900, 5000)
+            self.assertEqual(headers()["X-forge-startup"], "900:4010:8000")
+            for op in ("heartbeat", "checkpoint", "result"):
+                self.assertNotIn("X-forge-startup", headers(op))
+            clock.return_value += 116
+            self.assertEqual(headers()["X-forge-startup"], "4010:8000")
+            clock.return_value += 4
+            self.assertNotIn("X-forge-startup", headers())
+
+        with patch("runner.lan._serve", run), patch("time.monotonic", return_value=500) as clock:
+            serve(None, None)
+        self.assertIs(timings.get(), previous)
+
+    def test_pressure_only_sampled_on_local_claim_and_cleared(self, factory, ready):
+        conn = factory.return_value = connection()
+        sensor = MagicMock(side_effect=["io", None])
+
+        def run(engine, stopped, send, cache):
+            for op in ("claim", "heartbeat", "checkpoint", "result", "claim"):
+                send(op, {})
+
+        with (
+            patch("runner.lan.linux_pressure", sensor),
+            patch("runner.lan.sys.platform", "linux"),
+            patch("runner.lan._serve", run),
+        ):
+            serve(Engine(IMAGE, native=True), None)
+            serve(Engine(IMAGE, "peer", "fixture"), None)
+        self.assertEqual(sensor.call_count, 2)
+        headers = [c.kwargs["headers"].get("X-forge-pressure") for c in conn.request.call_args_list]
+        self.assertEqual(headers, ["io"] + [None] * 9)
+
+    def test_warm_labels_only_on_claim_and_only_while_resident(self, factory, ready):
+        conn = factory.return_value = connection()
+        job = "1327a070-97da-40fe-a9c0-ef4d8c3197df"
+
+        def run(engine, stopped, send, cache):
+            cache["one"] = cache["two"] = {}
+            cache.remember("one", job)
+            cache.remember("two", "invalid\nvalue")
+            for op in ("claim", "heartbeat", "checkpoint", "result"):
+                send(op, {})
+            cache.pop("one")
+            send("claim", {})
+
+        with patch("runner.lan._serve", run):
+            serve(None, None)
+        headers = [c.kwargs["headers"].get("X-forge-warm") for c in conn.request.call_args_list]
+        self.assertEqual(headers, [job] + [None] * 4)
+
     def test_failure_no_replay_and_recovery_window(self, factory, ready):
         failed, ok = connection(), connection()
         factory.side_effect = [failed, ok]
@@ -114,6 +186,54 @@ class SessionTests(unittest.TestCase):
 
 
 class LanTests(unittest.TestCase):
+    def poll_sequence(self, outcomes, extra_cost=0):
+        stopped = threading.Event()
+        delays = []
+        now = 100
+        steps = iter(outcomes)
+
+        def poll(*args):
+            nonlocal now
+            if len(delays) == 1:
+                now += extra_cost
+            outcome = next(steps)
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+
+        def wait(delay):
+            nonlocal now
+            delays.append(delay)
+            now += delay
+            if len(delays) == sum(x is not True for x in outcomes):
+                stopped.set()
+
+        with (
+            patch("runner.lan.work", side_effect=poll) as work,
+            patch("runner.lan.time.monotonic", side_effect=lambda: now),
+            patch(
+                "runner.lan.subprocess.check_output", return_value=(IMAGE + ":linux").encode()
+            ) as probe,
+            patch.object(stopped, "wait", side_effect=wait),
+        ):
+            self.assertEqual(serve(Engine(IMAGE), stopped), 0)
+        self.assertEqual(work.call_count, len(outcomes))
+        self.assertEqual(probe.call_count, len(outcomes))
+        return delays
+
+    def test_single_early_poll_then_original_schedule(self):
+        self.assertEqual(self.poll_sequence([False] * 4), [9] * 4)
+        self.assertEqual(
+            self.poll_sequence([True, True] + [False] * 6, 0.25), [0.5, 1.25, 4, 8, 9, 9]
+        )
+        self.assertEqual(self.poll_sequence([True, False, True, False]), [0.5, 0.5])
+        self.assertEqual(self.poll_sequence([True, False, False, False], 2), [0.5, 0, 4])
+
+    def test_throttle_ends_early_poll_window(self):
+        limited = HTTPError("https://example.invalid", 429, "", {}, None)
+        self.assertEqual(self.poll_sequence([True, False, limited, False]), [0.5, 25, 9])
+        self.assertEqual(self.poll_sequence([True, limited, False]), [25, 9])
+
     @patch("runner.__main__.HTTPSConnection")
     def test_lan_connect_failover_before_send(self, factory):
         slow, ready = MagicMock(), MagicMock()

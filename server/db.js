@@ -50,9 +50,85 @@ export function store(env) {
     rev: 0,
     created: Date.now(),
   });
-  // A failed revision guard rolls back the entire D1 batch.
-  async function save(...rows) {
+  const save = (...rows) => commit(rows);
+  function startDirector(task, lease) {
+    // Reject acquisition racing a pause or proposal. Fence a prepared tick,
+    // but never invalidate the revision a pending receipt needs to settle.
+    const guard = sql(
+      "UPDATE records SET rev=rev+? WHERE kind='task' AND id=? AND rev=?",
+      task.ticket ? 0 : 1,
+      task.id,
+      task.rev,
+    );
+    return commit([lease], guard);
+  }
+  // Stop the owner present at commit time, even if a heartbeat or recovery
+  // arrived after the control request read the task. No session is also valid.
+  function stopDirector(task, ...pending) {
+    const close = sql(
+      `UPDATE records SET data=json_set(data,'$.ended','stopped'),rev=rev+1
+      WHERE kind='director' AND scope=? AND id=? AND json_extract(data,'$.ended') IS NULL`,
+      task.scope,
+      'director:' + task.id,
+    );
+    return commit([task, ...pending], undefined, close);
+  }
+  // Updating a per-entrant counter must not overwrite other entrants' counts.
+  // Keep the task revision, job insert, admission check and audit in one batch.
+  function saveSubmission(job, task) {
+    const path = `$.counts."${job.owner}"`;
+    const next = 'json_set(data,?,coalesce(json_extract(data,?),0)+1)';
+    const reserve = sql(
+      `UPDATE records SET data=${next},rev=rev+1
+       WHERE id=? AND kind='arena' AND scope=? AND json_extract(data,'$.version')=?
+         AND NOT coalesce(json_extract(data,'$.frozen'),0)
+         AND json_extract(data,'$.start')<=? AND (json_extract(data,'$.end') IS NULL OR json_extract(data,'$.end')>?)
+         AND coalesce(json_extract(data,?),0)<json_extract(data,'$.limit')
+         AND length(CAST(${next} AS BLOB))<1500000`,
+      path,
+      path,
+      job.arena,
+      job.scope,
+      job.version,
+      job.created,
+      job.created,
+      path,
+      path,
+      path,
+    );
+    return commit(task ? [job, task] : [job], reserve);
+  }
+  // Serialize starts across shared projects without invalidating a concurrent runner poll.
+  function saveExperiment(run, node, task) {
+    const guard = sql(
+      `UPDATE records SET rev=rev WHERE kind='identity' AND id=? AND rev=? AND NOT EXISTS (
+         SELECT 1 FROM records WHERE kind='experiment' AND json_extract(data,'$.state') IN ('queued','running')
+           AND (json_extract(data,'$.requirements.node')=? OR
+             (json_extract(data,'$.base')=? AND json_extract(data,'$.candidate')=?))
+       ) AND (? IS NULL OR EXISTS (
+         SELECT 1 FROM records WHERE kind='arena' AND id=? AND scope=? AND NOT coalesce(json_extract(data,'$.frozen'),0)
+           AND json_extract(data,'$.version')=? AND ? < ?
+       ))`,
+      node.id,
+      node.rev,
+      node.id,
+      run.base,
+      run.candidate,
+      task?.arena ?? null,
+      task?.arena ?? null,
+      run.scope,
+      run.version,
+      Date.now(),
+      run.deadline ?? null,
+    );
+    return commit(task ? [run, task] : [run], guard);
+  }
+  // A failed revision or admission guard rolls back the entire D1 batch.
+  async function commit(rows, reserve, after) {
     const batch = [];
+    const guarded = (statement) =>
+      batch.push(statement, sql('INSERT INTO guard VALUES(changes())'), sql('DELETE FROM guard'));
+    if (reserve) guarded(reserve);
     for (const row of rows) {
       const data = encode(row);
       ensure(new TextEncoder().encode(data).length < 1500000, '记录过大', 413);
@@ -67,13 +143,9 @@ export function store(env) {
             row.created,
           ),
         );
-      else
-        batch.push(
-          sql('UPDATE records SET data=?,rev=rev+1 WHERE id=? AND rev=?', data, row.id, row.rev),
-          sql('INSERT INTO guard VALUES(changes())'),
-          sql('DELETE FROM guard'),
-        );
+      else guarded(sql('UPDATE records SET data=?,rev=rev+1 WHERE id=? AND rev=?', data, row.id, row.rev));
     }
+    if (after) batch.push(after);
     if (actor && !['heartbeat', 'claim'].includes(operation)) {
       const row = rows[0];
       batch.push(
@@ -115,11 +187,27 @@ export function store(env) {
   async function trials(scope, ids) {
     if (!ids.length) return [];
     const query = sql(
-      "SELECT r.id,r.kind,r.scope,r.rev,r.created,json_remove(r.data,'$.parts','$.leases','$.attempts','$.checks') AS data FROM json_each(?) ids JOIN records r ON r.id=ids.value WHERE r.scope=? AND r.kind='job' ORDER BY ids.key",
+      "SELECT r.id,r.kind,r.scope,r.rev,r.created,json_remove(r.data,'$.parts','$.leases','$.attempts','$.checks','$.handoffs','$.execution','$.queueTurn','$.lastClaimedAt','$.queueMs','$.startupTimeouts') AS data FROM json_each(?) ids JOIN records r ON r.id=ids.value WHERE r.scope=? AND r.kind='job' ORDER BY ids.key",
       JSON.stringify(ids),
       scope,
     );
     return (await query.all()).results.map(decode);
   }
-  return { get, list, create, save, put, read, sql, batch, decode, trials, audit };
+  return {
+    get,
+    list,
+    create,
+    save,
+    saveSubmission,
+    startDirector,
+    stopDirector,
+    saveExperiment,
+    put,
+    read,
+    sql,
+    batch,
+    decode,
+    trials,
+    audit,
+  };
 }

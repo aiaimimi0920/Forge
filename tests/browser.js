@@ -59,6 +59,8 @@ test('NAccount-only browser workspace', async (t) => {
     await page.getByText('当前租约 / 上次轮询', { exact: true }).waitFor();
     await page.getByText('尚未轮询', { exact: true }).first().waitFor();
     await page.getByText('通信恢复中 · 短用例优先', { exact: true }).waitFor();
+    await page.getByText('I/O 压力较高', { exact: true }).waitFor();
+    await page.getByText('容器启动偏慢 · 平均 4.30 秒（3 次）', { exact: true }).waitFor();
     await page.setViewportSize({ width: 390, height: 900 });
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
     await page.setViewportSize({ width: 1440, height: 940 });
@@ -69,6 +71,8 @@ test('NAccount-only browser workspace', async (t) => {
     const runner = page.locator('tr').filter({ hasText: 'Fixture runner' }).filter({ hasText: '调度设置' });
     await runner.getByText('已暂停', { exact: true }).waitFor();
     assert.equal(await runner.getByText(/通信恢复中/).count(), 0);
+    assert.equal(await runner.getByText(/压力较高/).count(), 0);
+    assert.equal(await runner.getByText(/容器启动/).count(), 0);
     await runner.getByText('Other', { exact: true }).waitFor();
     await page.locator('[data-action="grant"]').click();
     assert.equal(await page.locator('select[name=role]').inputValue(), 'viewer');

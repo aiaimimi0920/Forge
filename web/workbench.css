@@ -183,6 +183,22 @@ dialog:has(.author) #issue:not(:empty) {
   display: block;
   margin-top: 6px;
 }
+#revision-preview,
+#report-source {
+  margin: 10px 0;
+  padding: 10px 12px;
+  border-left: 3px solid var(--yellow);
+  background: var(--ctrl);
+  font-size: 14px;
+}
+#revision-diff {
+  margin: 8px 0;
+  max-height: 22dvh;
+  padding: 10px;
+}
+#apply-revision {
+  color: var(--red);
+}
 .submit-line {
   margin: 12px 0 0;
 }
@@ -208,9 +224,6 @@ dialog details pre {
   font-size: 12px;
   padding: 2px 8px;
 }
-.coding:has(#return-code) #code:not(:focus) {
-  height: clamp(145px, 18dvh, 260px);
-}
 .report progress {
   width: 100%;
   height: 7px;
@@ -225,6 +238,83 @@ dialog details pre {
 }
 .report details[open] pre {
   min-height: 46px;
+}
+.dispatch {
+  margin: 10px 0;
+  font-size: 13px;
+}
+.dispatch table {
+  table-layout: fixed;
+  white-space: normal;
+  font-size: inherit;
+}
+.dispatch :is(th, td) {
+  position: static;
+  padding: 6px 4px;
+}
+.dispatch :is(th, td):first-child {
+  width: 40%;
+  text-align: left;
+}
+.dispatch small {
+  display: block;
+  font: 11px var(--mono);
+  margin: 2px 0;
+}
+.dispatch p {
+  margin: 6px 0;
+}
+.metrics {
+  white-space: normal;
+  font-size: 13px;
+  table-layout: fixed;
+  text-align: right;
+}
+.metrics :is(th, td) {
+  position: static;
+  padding: 7px 4px;
+}
+.metrics :is(th, td):first-child {
+  text-align: left;
+  width: 32%;
+}
+.metrics small {
+  font: 11px var(--mono);
+  display: block;
+  margin: 2px 0 0;
+}
+.metrics small .link {
+  font: inherit;
+  margin: 0;
+  padding: 3px 0;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.trend meter {
+  display: block;
+  width: 100%;
+  margin: 2px 0;
+}
+.comparison {
+  overflow-wrap: anywhere;
+}
+.comparison label {
+  grid-template-columns: minmax(0, 1fr);
+}
+.comparison select {
+  width: 100%;
+  min-width: 0;
+}
+#pair-scores {
+  margin-top: 14px;
+}
+#file-diff {
+  max-height: 30dvh;
+}
+.metrics + p {
+  font-size: 12px;
+  line-height: 1.6;
+  margin: 8px 0;
 }
 .bad {
   color: color-mix(in srgb, var(--red) 80%, var(--ink));

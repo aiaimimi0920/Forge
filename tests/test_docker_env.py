@@ -52,9 +52,10 @@ class DockerEnvironment(unittest.TestCase):
             patch.object(subprocess, "Popen") as launch,
             patch.object(subprocess, "run") as kill,
             patch.object(sandbox.threading, "Thread"),
+            patch.object(sandbox.Sandbox, "_read", return_value=b"ready\n"),
         ):
             launch.return_value.wait.side_effect = [subprocess.TimeoutExpired("docker", 5), 0]
-            with sandbox.Sandbox("fixture:1", {}, 256, 1) as box:
+            with sandbox.Sandbox("fixture:1", {"mode": "run"}, 256, 1) as box:
                 self.assertEqual(os.environ, self.parent)
                 os.environ["DOCKER_CONTEXT"] = "changed-after-launch"
         self.assertEqual(launch.call_args.args[0][:2], ["docker", "run"])

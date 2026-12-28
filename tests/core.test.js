@@ -228,6 +228,11 @@ test('model catalog order, token accounting, no calls outside budget', async () 
   assert.equal(result.micros, 46);
   await assert.rejects(() => responses({ ...prompt, maxMicros: 1 }, call, prices));
   assert.equal(calls.filter((x) => x === '/v1/responses').length, 1);
+  const parent = crypto.randomUUID();
+  await assert.rejects(
+    responses({ ...prompt, relay: { parent }, references: [{ id: parent, forkable: true }] }, call, prices),
+    /接力提案未引用指定基准/,
+  );
 });
 
 test('large authorized values never round the output allowance up or the charge down', async () => {

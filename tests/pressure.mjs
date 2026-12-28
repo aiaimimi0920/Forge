@@ -1,61 +1,21 @@
 // Local workerd + disposable D1. Session resolution, not issuer capacity.
 import assert from 'node:assert/strict';
-import { readFile, readdir } from 'node:fs/promises';
-import { fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { build } from 'esbuild';
-import { Miniflare } from 'miniflare';
-import { digest } from '../server/db.js';
+import { localWorker } from './local-worker.js';
 
 const seconds = Number(process.argv[2]);
 assert(Number.isInteger(seconds) && seconds >= 5 && seconds <= 1800);
 assert.equal(resolve(), resolve(process.env.FORGE_RESTORE_ROOT, 'source'));
-const origin = 'https://pressure.example.invalid';
-const key = crypto.randomUUID();
-const settings = JSON.parse(await readFile(new URL('../wrangler.jsonc', import.meta.url), 'utf8'));
-const { outputFiles } = await build({
-  entryPoints: [fileURLToPath(new URL('../server/index.js', import.meta.url))],
-  bundle: true,
-  write: false,
-  format: 'esm',
-});
-const mf = new Miniflare({
-  workers: [
-    {
-      config: {
-        name: 'forge-pressure',
-        compatibilityDate: settings.compatibility_date,
-        compatibilityFlags: settings.compatibility_flags,
-        manifest: {
-          modulesRoot: resolve(),
-          mainModule: 'test.mjs',
-          modules: { 'test.mjs': { type: 'esm', contents: outputFiles[0].text } },
-        },
-        env: {
-          DB: { type: 'd1', id: 'pressure' },
-          FORGE_ORIGIN: { type: 'text', value: origin },
-          FORGE_ADMIN_KEY: { type: 'text', value: key },
-        },
-      },
-      dev: { outboundService: { type: 'fetcher', handler: () => Response.error() } },
-    },
-  ],
-});
+const mf = await localWorker('pressure');
+const { admin } = mf;
 const samples = new Map();
 const count = 16;
 const projectIds = [];
 const viewers = [];
 async function post(user, op, data, expected = 200, measure = false) {
   const start = performance.now();
-  const response = await mf.dispatchFetch(origin + '/api/' + op, {
-    redirect: 'manual',
-    method: 'POST',
-    headers: { Origin: origin, 'Content-Type': 'application/json', ...user.headers },
-    body: JSON.stringify(data),
-  });
-  const result = await response.json();
-  assert.equal(response.status, expected, op + ' HTTP ' + response.status);
+  const result = await mf.post(user, op, data, expected);
   if (measure) {
     const key = op + ':' + expected;
     if (!samples.has(key)) samples.set(key, []);
@@ -63,39 +23,11 @@ async function post(user, op, data, expected = 200, measure = false) {
   }
   return result;
 }
-const admin = { headers: { Authorization: 'Bearer ' + key } };
 async function prepare() {
-  const db = await mf.getD1Database('DB');
-  for (const file of (await readdir('migrations')).filter((f) => f.endsWith('.sql')).sort()) {
-    const sql = await readFile(resolve('migrations', file), 'utf8');
-    await db.batch(
-      sql
-        .split(';')
-        .map((s) => s.trim())
-        .filter(Boolean)
-        .map((s) => db.prepare(s)),
-    );
-  }
-  await post(admin, 'naccount', { clientId: 'offline', callback: origin + '/auth/callback' });
   for (let i = 0; i < count; i++) {
     const { id: project } = await post(admin, 'project', { name: 'Private ' + i, language: 'python' });
-    const { id } = await post(admin, 'access', {
-      project,
-      subject: 'offline-' + i,
-      role: 'viewer',
-      name: 'Viewer ' + i,
-    });
-    const value = crypto.randomUUID();
-    await db
-      .prepare('INSERT INTO sessions VALUES(?,?,?)')
-      .bind(await digest(value), id + ':oidc:offline', Date.now() + 3600000)
-      .run();
     projectIds.push(project);
-    viewers.push({
-      id,
-      project,
-      headers: { Cookie: 'forge=' + value, 'CF-Connecting-IP': '192.0.2.' + (i + 1) },
-    });
+    viewers.push(await mf.session(project, 'viewer', i));
   }
 }
 async function read(user, index, revoked) {

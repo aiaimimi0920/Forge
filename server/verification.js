@@ -3,8 +3,7 @@ import { ensure } from './db.js';
 import { key } from './schema.js';
 import { checkSource, checkVerification, solution } from './source.js';
 import { testingWrong } from './verification-run.js';
-import { compatible, matchingProfile } from './scheduler.js';
-import { fleet } from './fleet.js';
+import { activity, retries, waitReason } from './progress.js';
 
 const start = z.strictObject({
   id: key,
@@ -20,24 +19,6 @@ const active = (v) => ['queued', 'running'].includes(v.state);
 export async function checkIdle(db, draft) {
   if (draft.verification)
     ensure(!active(await db.get('verification', draft.verification)), '请先等待验题完成或取消验题', 409);
-}
-
-// Keep the author informed without disclosing machine IDs, tokens or case order.
-function activity(v, now) {
-  let inFlight = 0,
-    overdue = 0,
-    renewalSeconds;
-  for (const l of Object.values(v.leases)) {
-    if (l.until <= now) {
-      if (l.token) overdue++; // An infra retry marker is not a lost reply.
-      continue;
-    }
-    inFlight++;
-    const seconds = Math.ceil((l.until - now) / 1000);
-    if (seconds <= (l.leaseSeconds === 45 ? 20 : 35))
-      renewalSeconds = Math.min(renewalSeconds ?? seconds, seconds);
-  }
-  return { inFlight, ...(overdue && { overdue }), ...(renewalSeconds && { renewalSeconds }) };
 }
 
 export function verificationView(v) {
@@ -64,7 +45,7 @@ export function verificationView(v) {
           currentLanguage: negative ? v.wrongLanguage : language,
         }
       : {}),
-    retries: Object.values(v.attempts).reduce((sum, n) => sum + n - 1, 0),
+    retries: retries(v),
     ...(failure
       ? {
           failure,
@@ -147,19 +128,4 @@ export async function verifyApi(db, user, op, input) {
   d.verification = v.id;
   await db.save(v, d);
   return verificationView(v);
-}
-
-// Return a reason only, never identities, inventory or another project's work.
-async function waitReason(db, v) {
-  const local = (await fleet(db, v.scope)).filter((n) => n.location === 'local' && n.trusted);
-  if (!local.length) return 'unavailable';
-  const capable = local.filter((n) => compatible(v, { ...n, paused: false }));
-  if (!capable.length) return 'mismatch';
-  const enabled = capable.filter((n) => !n.paused);
-  if (!enabled.length) return 'paused';
-  const online = enabled.filter((n) => n.status !== 'offline');
-  if (!online.length) return 'offline';
-  const ready = online.filter((n) => n.inventory && matchingProfile(v.requirements, n.inventory));
-  if (!ready.length) return 'environment';
-  return ready.some((n) => !n.busy) ? 'ready' : 'busy';
 }

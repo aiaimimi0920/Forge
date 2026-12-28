@@ -1,5 +1,6 @@
 import { $, api, request, btn, table, esc, opts, fmt, short, bar, empty } from './ui.js';
 import { nodeTable } from './fleet.js';
+import { researchTable } from './research-status.js';
 import { draftRow } from './verification.js';
 import { verdict } from './report.js';
 import { clearBuffers, canRetry } from './solve.js';
@@ -37,7 +38,7 @@ const state = (k) => '<span class="' + (k === 'done' ? 'good' : '') + '">' + esc
 const list = (rows, fn) => rows.map((v) => [v.id, fn(v)]);
 function jobs(rows) {
   return table(
-    ['提交', '竞赛', '参赛者', '语言', '阶段', '状态', '已处理', '得分', '中位 ms', '操作'],
+    ['提交', '竞赛', '参赛者', '语言', '阶段', '状态', '已处理', '得分', '加权耗时 ms', '操作'],
     rows.map((j) => [
       btn('job', short(j.id), j.id, 'link'),
       esc(by(w.arenas, j.arena)?.title),
@@ -184,7 +185,7 @@ async function render() {
             '</select>',
         ) +
         table(
-          ['排名', '版本', '参赛者', '语言', '总体得分', '延迟 ms', '内存 KiB', '目标值', '前沿'],
+          ['排名', '版本', '参赛者', '语言', '总体得分', '加权耗时 ms', '峰值内存 KiB', '目标值', '前沿'],
           ids.map((id, i) => {
             const r = by(b.rows, id);
             return [
@@ -225,27 +226,8 @@ async function render() {
         ]),
       );
   } else if (page === 'research') {
-    primary = action('research', '新建任务');
-    body = table(
-      ['策略', '任务', '状态', '提交', '已占用 Token', '已占用 µUSD', '操作'],
-      w.tasks.map((t) => [
-        t.strategy,
-        short(t.id),
-        t.reason === 'unknown'
-          ? '<span role="alert">' + (t.state === 'cancelled' ? '已取消' : '已停止') + ' · 用量待核对</span>'
-          : state(t.state),
-        t.jobs.length + '/' + t.limit,
-        t.spentTokens,
-        t.spentMicros,
-        btn('task', '分析', t.id) +
-          (t.state === 'active'
-            ? btn('pause', '暂停', t.id) + (t.strategy !== 'agent' ? btn('tick', '推进', t.id) : '')
-            : t.state === 'paused'
-              ? btn('resume', '继续', t.id)
-              : '') +
-          (['active', 'paused'].includes(t.state) ? btn('stop', '取消', t.id, 'danger') : ''),
-      ]),
-    );
+    primary = '<div class="actions">' + btn('relay', '接力优化') + action('research', '新建任务') + '</div>';
+    body = researchTable(w.tasks, state);
   } else if (page === 'registry')
     body = table(
       ['交付包', '作者', '语言', '终测', '泛化', '操作'],
@@ -472,7 +454,12 @@ setInterval(async () => {
   }
   if (
     !w.jobs.some((j) => ['queued', 'running'].includes(j.state)) &&
-    !w.tasks.some((t) => t.state === 'active') &&
+    !w.tasks.some(
+      (t) =>
+        t.state === 'active' ||
+        t.director?.status === 'online' ||
+        (t.reservation?.until && !t.alerts?.includes('unconfirmed')),
+    ) &&
     !(page === 'nodes' && admin)
   )
     return;

@@ -4,12 +4,20 @@ import { admin, enqueue, canRead } from './arena.js';
 import { readableCases } from './datasets.js';
 import { ensure, secret } from './db.js';
 import { select, analyze, trial, utility, frontier } from './optimizer.js';
+import { configureRetest, interruptRetest, screenTrial } from './retest.js';
+import { validateRelay, relayBrief } from './relay.js';
+import { nextProfile, pinnedNode, researchCheck } from './preflight.js';
+import { abandon, meter, settle } from './meter.js';
+import { session, directorSession, checkDriver } from './director.js';
+import { researchStatus } from './research-status.js';
 const config = z.strictObject({
   arena: key,
   base: key.optional(),
   language: lang.optional(),
   independentRounds: z.int().min(0).max(300).default(0),
+  relay: z.boolean().optional(),
   repairFailures: z.boolean().default(false),
+  retest: z.strictObject({ node: key, limit: pos.max(10) }).optional(),
   strategy: z.enum(['grid', 'random', 'bayes', 'ablation', 'evolution', 'agent']),
   space: z.record(ident, z.array(num).min(1).max(64)).default({}),
   seeds: z.array(z.int()).min(1).max(10).default([0]),
@@ -28,6 +36,12 @@ const config = z.strictObject({
   callMicros: pos.default(1),
 });
 const target = z.strictObject({ id: key });
+const step = target.extend({ run: key.optional() });
+const tick = z.union([
+  step,
+  step.extend({ prepare: z.literal(true) }),
+  step.extend({ ready: z.strictObject({ rev: pos, model: label }) }),
+]);
 export async function research(db, u, op, x) {
   if (op === 'research') {
     admin(u);
@@ -66,6 +80,7 @@ export async function research(db, u, op, x) {
       '种子须唯一，提交上限须为种子数的整数倍',
       422,
     );
+    if (c.relay) validateRelay(c, a);
     if (c.strategy === 'agent') {
       ensure(new Set(c.agents.map(({ id }) => id)).size === c.agents.length, '参赛身份不能重复', 422);
       ensure(
@@ -95,6 +110,7 @@ export async function research(db, u, op, x) {
       spentTokens: 0,
       spentMicros: 0,
     });
+    if (t.retest) await configureRetest(db, t, v, j);
     return db.save(t);
   }
   const args = (
@@ -106,19 +122,32 @@ export async function research(db, u, op, x) {
           parents: z.array(key).max(8).default([]),
           tokens: z.int().nonnegative(),
           micros: z.int().nonnegative(),
+          meter: meter.optional(),
         })
-      : target
+      : op === 'tick'
+        ? tick
+        : op === 'directorsession'
+          ? session
+          : target
   ).parse(x);
   const t = await db.get('task', args.id);
   ensure(u.role === 'admin' || (u.role === 'director' && u.scope === t.scope));
+  if (op === 'researchcheck') return researchCheck(db, t);
+  if (op === 'researchstatus') {
+    admin(u);
+    return researchStatus(db, t);
+  }
+  if (op === 'directorsession') return directorSession(db, t, u, args);
+  if (op === 'tick') await checkDriver(db, t, u, args.run);
+  if (args.ready) ensure(t.strategy === 'agent' && args.ready.rev === t.rev, '任务已变化，请重新检查', 409);
   if (['pause', 'resume', 'stop'].includes(op)) {
     admin(u);
     ensure(['active', 'paused'].includes(t.state), '任务已结束', 409);
     t.state = { pause: 'paused', resume: 'active', stop: 'cancelled' }[op];
     const pending = [];
     if (op === 'stop') {
-      if (t.ticket) t.reason = 'unknown';
-      delete t.ticket;
+      pending.push(...(await interruptRetest(db, t)));
+      abandon(t);
       if (t.jobs.length) {
         const job = await db.get('job', t.jobs.at(-1));
         if (['queued', 'running'].includes(job.state)) {
@@ -128,16 +157,17 @@ export async function research(db, u, op, x) {
         }
       }
     }
-    await db.save(t, ...pending);
+    if (op === 'resume') await db.save(t);
+    else await db.stopDirector(t, ...pending);
     return { state: t.state };
   }
   ensure(t.state === 'active', '任务未运行', 409);
   async function finish(reason) {
     t.state = 'done';
     // A terminal event cannot certify an outstanding provider charge.
-    t.reason = t.ticket ? 'unknown' : reason;
-    delete t.ticket;
-    await db.save(t);
+    t.reason = reason;
+    abandon(t);
+    await db.save(t, ...(await interruptRetest(db, t)));
     return { state: t.state, reason: t.reason };
   }
   if (t.deadline <= Date.now()) return finish('deadline');
@@ -159,11 +189,15 @@ export async function research(db, u, op, x) {
       '父版本不属于本轮许可',
       403,
     );
+    if (ticket.relayParent)
+      ensure(
+        a.sharing === 'collab' && args.parents.includes(ticket.relayParent),
+        '接力提案必须引用本轮指定的基准版本',
+        403,
+      );
     const agent = await db.get('identity', ticket.agent);
     ensure(!agent.revoked);
-    delete t.ticket;
-    t.spentTokens += args.tokens - t.callTokens;
-    t.spentMicros += args.micros - t.callMicros;
+    settle(t, args);
     const job = await enqueue(
       db,
       agent,
@@ -180,22 +214,46 @@ export async function research(db, u, op, x) {
   ensure(jobs.length === t.jobs.length, '实验记录缺失', 503);
   if (jobs.some((j) => ['queued', 'running'].includes(j.state))) return { state: 'waiting' };
   const n = t.strategy === 'agent' ? 1 : t.seeds.length;
+  const priorRounds = t.history.length;
   if (jobs.length && jobs.length === n * (t.history.length + 1)) {
     const group = jobs.slice(-n);
-    t.history.push(trial(group, t));
+    const entry = trial(group, t);
+    if (t.screen) {
+      entry.review = await screenTrial(db, t, jobs, a);
+      if (!entry.review) return { state: 'waiting' };
+    }
+    t.history.push(entry);
     t.analysis = analyze(t.history, t.space);
     t.analysis.pareto = frontier(t.history, t.directions);
-    if (t.analysis.stale >= t.patience) return finish('plateau');
+    if (entry.review?.outcome === 'stopped') return finish('retestStopped');
+    if ((t.screen ?? t.analysis).stale >= t.patience) return finish('plateau');
+    if (t.screen && t.screen.used >= t.retest.limit) return finish('retestLimit');
   }
   if (jobs.length >= t.limit) return finish('limit');
   if (t.strategy === 'agent') {
     if (t.spentTokens + t.callTokens > t.tokens || t.spentMicros + t.callMicros > t.micros)
       return finish('budget');
-    const profile = t.agents[jobs.length % t.agents.length],
-      agent = await db.get('identity', profile.id);
+    const { stop, independent, relay, profile, agent } = await nextProfile(db, t, a, jobs);
+    if (stop) return finish(stop);
+    if (t.relay && agent.revoked) return finish('identityRevoked');
     ensure(!agent.revoked);
     if ((a.counts[agent.id] || 0) >= a.limit) return finish('quota');
-    const independent = jobs.length < (t.independentRounds || 0) * t.agents.length;
+    if (args.prepare || args.ready) {
+      if (args.ready) ensure(args.ready.model === profile.model, '本轮模型已变化，请重新检查', 409);
+      // Commit completed reviews even if the local configuration check fails.
+      if (args.prepare && t.history.length > priorRounds) await db.save(t);
+      if ((await pinnedNode(db, t, a)) === 'unavailable')
+        return { state: 'waiting', reason: 'nodeUnavailable' };
+      if (args.prepare)
+        return {
+          state: 'prepare',
+          rev: t.rev,
+          model: profile.model,
+          maxTokens: t.callTokens,
+          maxMicros: t.callMicros,
+          deadline: Math.min(t.deadline, a.end || Infinity),
+        };
+    }
     const recent = jobs.filter((j) => j.owner === agent.id).slice(-5);
     const last = recent.at(-1);
     // Only this agent's last attempt can be returned for repair. Never send a
@@ -205,14 +263,25 @@ export async function research(db, u, op, x) {
       last?.state === 'failed' &&
       ['wrong', 'compile', 'runtime', 'timeout', 'memory', 'output'].includes(last.failure) &&
       canRead(last, agent, a);
+    const preferred = t.relay && independent ? undefined : t.screen?.leader;
     const pool = [base, ...jobs]
       .filter(
-        (j) => j && j.state === 'done' && (!independent || j.owner === agent.id) && canRead(j, agent, a),
+        (j) =>
+          j &&
+          j.state === 'done' &&
+          (!independent || j.owner === agent.id) &&
+          (!relay || j.id === relay.parent || j.owner === agent.id) &&
+          canRead(j, agent, a),
       )
-      .sort((a, b) => utility(b.scores, t) - utility(a.scores, t))
+      .sort(
+        (a, b) =>
+          Number(b.id === preferred) - Number(a.id === preferred) ||
+          utility(b.scores, t) - utility(a.scores, t),
+      )
       .slice(0, repair ? 2 : 3);
     if (repair) pool.push(last);
     const parents = pool.filter((j) => j.owner === agent.id || a.sharing === 'collab').map((j) => j.id);
+    if (relay) ensure(parents.includes(relay.parent), '无法读取接力基准', 403);
     const p = await db.read((await db.get('version', a.version)).hash);
     const examples = await readableCases(db, p, true);
     const references = await Promise.all(
@@ -226,22 +295,26 @@ export async function research(db, u, op, x) {
     const now = Date.now();
     if (now >= t.deadline) return finish('deadline');
     if (a.end && now >= a.end) return finish('frozen');
+    if (args.ready) ensure(Math.min(t.deadline, a.end || Infinity) > now + 5000, '研发授权即将过期', 409);
     t.spentTokens += t.callTokens;
     t.spentMicros += t.callMicros;
     t.ticket = {
       token: secret(),
       agent: agent.id,
       parents,
+      ...(relay && { relayParent: relay.parent }),
       by: u.id,
       until: Math.min(t.deadline, a.end || Infinity, now + 600000),
     };
     await db.save(t);
     return {
       state: 'generate',
+      meterVersion: 1,
       token: t.ticket.token,
       profile,
       language,
       independent,
+      ...(relay && { relay: relayBrief(t, relay.parent) }),
       constraints: {
         timeMs: p.timeMs,
         memoryMB: p.memoryMB,
@@ -264,8 +337,9 @@ export async function research(db, u, op, x) {
   const offset = jobs.length % n;
   const point = offset ? jobs.at(-1).params : select(t.space, t.strategy, t.history);
   if (!point) return finish('exhausted');
+  if (t.screen && (a.counts.admin || 0) >= a.limit) return finish('quota');
   const src = await db.read(base.source);
-  const parents = [...new Set([base.id, t.analysis?.best?.id].filter(Boolean))];
+  const parents = [...new Set([base.id, t.screen ? t.screen.leader : t.analysis?.best?.id].filter(Boolean))];
   const job = await enqueue(
     db,
     { id: 'admin', role: 'admin', name: '参数搜索' },

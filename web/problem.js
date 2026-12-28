@@ -37,5 +37,6 @@ export function caseView(c, index) {
 export function description(p) {
   return `<div class="kicker">${esc(p.code)} / ${esc(p.type)}</div><h2>${esc(p.title)}</h2>
     <p class="dim">${esc(p.timeMs)} ms　·　${esc(p.memoryMB)} MB　·　${p.languages.map((l) => esc(languages[l])).join(' / ')}</p>
+    ${p.repeat > 1 ? `<p>${p.node ? '固定节点 · ' : ''}${p.type === 'benchmark' ? '预热 1 次 · ' : ''}每点计时 ${esc(p.repeat)} 次，耗时取中位数。</p>` : ''}
     <div class="statement">${statement(p.statement)}</div>`;
 }

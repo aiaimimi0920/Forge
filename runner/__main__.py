@@ -1,6 +1,8 @@
 import argparse
+import hashlib
 import json
 import os
+import re
 import select
 import ssl
 import subprocess
@@ -13,7 +15,7 @@ from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Requ
 
 from .calibration import calibrate, inventory
 from .judge import evaluate
-from .sandbox import DEFAULT, cancelled, docker_env
+from .sandbox import DEFAULT, STARTUP_SECONDS, cancelled, docker_env
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -45,13 +47,58 @@ class LanHTTPS(HTTPSHandler):
         return self.do_open(self.connect, req)
 
 
+class StartupWindow:
+    """A process-local hint, independent of answer duration and link recovery."""
+
+    def __init__(self):
+        self.samples = []
+
+    def append(self, sample):
+        limit = STARTUP_SECONDS * 1000
+        if not sample["ready"] and not sample["startupExpired"]:
+            return  # A lost lease or launch fault isn't a latency measurement, even at 8s.
+        # Nested sandboxes can close out of order, long after their handshake.
+        at = time.monotonic() - (sample["requestMs"] + sample["cleanupMs"]) / 1000
+        self.samples.append((at, min(limit, sample["startupMs"])))
+        self.samples = sorted(self.samples)[-3:]
+
+    def header(self):
+        cutoff = time.monotonic() - 120
+        return ":".join(str(ms) for at, ms in self.samples if at > cutoff)
+
+
+class WarmCache(dict):
+    """Keep one job label per resident executable, outside the guest payload."""
+
+    def __init__(self):
+        super().__init__()
+        self.jobs = {}
+
+    def remember(self, key, job):
+        self.jobs = {k: v for k, v in self.jobs.items() if k in self}
+        if (
+            key in self
+            and isinstance(job, str)
+            and re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", job)
+        ):
+            self.jobs[key] = (job, time.monotonic())
+
+    def header(self):
+        cutoff = time.monotonic() - 30
+        self.jobs = {k: v for k, v in self.jobs.items() if k in self and v[1] > cutoff}
+        return ":".join(self.jobs[key][0] for key in self if key in self.jobs)
+
+
 class LanSession:
     """One idle TLS socket. A concurrent heartbeat never waits for a checkpoint."""
 
-    def __init__(self):
+    def __init__(self, pressure=None):
         self.lock = threading.Lock()
+        self.pressure = pressure
         self.idle = None
         self.recovering_until = 0
+        self.startups = StartupWindow()
+        self.builds = WarmCache()
 
     def take(self):
         with self.lock:
@@ -135,8 +182,15 @@ def api(op, payload, *, short_lease=False, session=None):
     )
     timeout = 12 if short_lease and op == "heartbeat" else 25
     if short_lease and session is not None:
-        if op == "claim" and time.monotonic() < session.recovering_until:
-            req.add_header("X-Forge-Link", "recovering")
+        if op == "claim":
+            if time.monotonic() < session.recovering_until:
+                req.add_header("X-Forge-Link", "recovering")
+            if startup := session.startups.header():
+                req.add_header("X-Forge-Startup", startup)
+            if session.pressure and (reason := session.pressure()):
+                req.add_header("X-Forge-Pressure", reason)
+            if warm := session.builds.header():
+                req.add_header("X-Forge-Warm", warm)
         if u.scheme == "https":
             return session.send(req, timeout)
     handlers = [ProxyHandler({}), NoRedirect()]
@@ -144,6 +198,43 @@ def api(op, payload, *, short_lease=False, session=None):
         handlers.append(LanHTTPS())
     with build_opener(*handlers).open(req, timeout=timeout) as r:
         return json.load(r)
+
+
+def standard_claim(task, image):
+    p = task["problem"]
+    return (
+        task.get("leaseSeconds") == 45
+        and task.get("stage") in ("dev", "official")
+        and p.get("type") == "standard"
+        and p.get("profile") == "standard"
+        and p.get("steps", 1) == 1
+        and p.get("policy") != "benchmark"
+        and re.fullmatch(r"sha256:[a-f0-9]{64}", image) is not None
+        and re.fullmatch(r"[a-f0-9]{64}", task["sourceHash"]) is not None
+    )
+
+
+def build_identity(task, image):
+    """Only the process-local build key can ignore FORGE_PARAMS, never the claim."""
+    source = task["source"]
+    # The editor's default {} is also runtime-only. Keep legacy snapshots
+    # without a parameter object on the full source hash.
+    if not isinstance(source.get("params"), dict) or not standard_claim(task, image):
+        return task["sourceHash"]
+    # Preserve file installation order. SDK, dependencies and limits are in the outer key.
+    payload = json.dumps([source["language"], source["files"]], ensure_ascii=True)
+    return ("parameterized", hashlib.sha256(payload.encode("ascii")).hexdigest())
+
+
+def python_checked(task, image, environment):
+    """A syntax-only hint for one exact claim; never a cached executable."""
+    hint = task.get("pythonChecked")
+    return (
+        isinstance(hint, dict)
+        and task["source"].get("language") == "python"
+        and standard_claim(task, image)
+        and hint == dict(job=task["job"], sourceHash=task["sourceHash"], environment=environment)
+    )
 
 
 def work(call, profiles, cache):
@@ -179,7 +270,8 @@ def work(call, profiles, cache):
         image = profiles[p["profile"]]
         cache_key = (
             image,
-            task["sourceHash"],
+            p["profile"],
+            build_identity(task, image),
             json.dumps(p.get("sdk")),
             p["timeMs"],
             tuple(p.get("dependencies", [])),
@@ -188,8 +280,19 @@ def work(call, profiles, cache):
         def save(frame):
             call("checkpoint", dict(**lease, **frame))
 
+        if isinstance(cache, WarmCache):
+            # A terminal, failed or unacknowledged result must not renew this label.
+            cache.jobs.pop(cache_key, None)
         report = evaluate(
-            p, task["test"], task["source"], image, cache, cache_key, task.get("resume"), save
+            p,
+            task["test"],
+            task["source"],
+            image,
+            cache,
+            cache_key,
+            task.get("resume"),
+            save,
+            python_checked(task, image, hello["environment"]),
         )
     finally:
         cancelled.reset(context)
@@ -197,7 +300,15 @@ def work(call, profiles, cache):
         t.join()
     if renewal_error is not None:
         raise renewal_error
-    call("result", dict(**lease, report=report))
+    receipt = call("result", dict(**lease, report=report))
+    if (
+        isinstance(cache, WarmCache)
+        and report["status"] == "ok"
+        and task.get("stage") in ("dev", "official", "final")
+        and isinstance(receipt, dict)
+        and receipt.get("state") == "running"
+    ):
+        cache.remember(cache_key, task["job"])
     print(task["job"], task["index"], report["status"], flush=True)
     return True
 

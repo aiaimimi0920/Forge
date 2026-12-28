@@ -7,6 +7,7 @@ import { fixture, origin } from './oidc-fixture.js';
 import { routeBrowser } from './browser-fixture.js';
 import { runner } from '../server/scheduler.js';
 import { arenaApi } from '../server/arena.js';
+import { checkExperiment, checkTimingDraft, checkVersions, holdSources } from './version-browser.js';
 
 const correct = `a=list(map(int,input().split()))
 best=n=1
@@ -55,7 +56,7 @@ test('author, reviewer and participant: UI to Docker and leaderboard', async (t)
       name: `Local Docker ${i}`,
       location: 'local',
       trusted: true,
-      languages: ['python'],
+      languages: i === 1 ? ['python', 'cpp'] : ['python'],
       profiles: ['standard'],
       types: ['standard'],
       memoryMB: 512,
@@ -227,6 +228,11 @@ test('author, reviewer and participant: UI to Docker and leaderboard', async (t)
     await el('#code').fill('int main() {}');
     await click('#source-mode');
     assert.equal(JSON.parse(await el('#code').inputValue()).files['main.cpp'], 'int main() {}');
+    await page.keyboard.press('Escape');
+    await click('[data-action=submit]');
+    await see('#filename', '源码包');
+    assert.equal(await el('#language').inputValue(), 'cpp');
+    assert.equal(JSON.parse(await el('#code').inputValue()).files['main.cpp'], 'int main() {}');
     await el('#language').selectOption('python');
     assert.equal(await el('#code').inputValue(), 'if True:\n    ');
     await el('#code').fill(wrong);
@@ -235,16 +241,72 @@ test('author, reviewer and participant: UI to Docker and leaderboard', async (t)
     await page.keyboard.press('Escape');
     await click('[data-action=submit]');
     assert.equal(await el('#code').inputValue(), wrong);
-    const run = async (stage, source, expected) => {
+    const run = async (stage, source, expected, edit) => {
       await click(stage === 'dev' ? '#run' : '#send');
       await see('#result', '排队中');
       assert(await el('#send').isDisabled());
-      await evaluate(db, node, stage, source, expected);
+      assert(await el('#report-source').isHidden());
+      if (edit) {
+        await el('#code').fill(edit);
+        await see('#report-source', '提交时的 Python');
+      }
+      if (stage === 'official' && source === correct) {
+        await see('#result', '有可用节点，等待领取');
+        await see('#result', '已排队');
+        const lost = await call(db, node, 'claim', hello);
+        const other = await call(db, nodes[1], 'claim', hello);
+        await see('#result', '2 个节点执行中');
+        await see('#result', '首次领取前排队');
+        assert.match(await el('#revisions option').first().textContent(), /正式 · Python · 评测中/);
+        // Fail just one poll. Retrying the read must not create another submission.
+        await page.evaluate(() => {
+          const fetch = window.fetch;
+          window.fetch = async (...args) => {
+            if (args[0] !== '/api/job') return fetch(...args);
+            window.fetch = fetch;
+            throw new Error('poll interrupted');
+          };
+        });
+        await see('#result', '上次读取的进度');
+        await see('#result', '2 个节点执行中');
+        const row = await db.get('job', lost.job);
+        row.leases[lost.index].until = Date.now() - 1;
+        await db.save(row);
+        await click('#result button');
+        await see('#result', '1 个测试点未按时回报');
+        const takeover = await call(db, nodes[2], 'claim', hello);
+        assert.equal(takeover.job, lost.job);
+        assert.equal(takeover.index, lost.index);
+        await see('#result', '1 个测试点正在重评');
+        await see('#result', '首次领取前排队');
+        const text = await el('#result').textContent();
+        assert(!/98761|未按时回报|Local Docker/.test(text));
+        assert(!text.includes(takeover.token));
+        await el('#result').scrollIntoViewIfNeeded();
+        await capture('progress');
+        await page.setViewportSize({ width: 390, height: 900 });
+        await el('#result').scrollIntoViewIfNeeded();
+        await capture('progress-mobile');
+        await page.setViewportSize({ width: 1440, height: 940 });
+        await Promise.all([
+          finish(db, nodes[1], other, stage, source, 'ok'),
+          finish(db, nodes[2], takeover, stage, source, 'ok'),
+        ]);
+        assert.equal(await call(db, node, 'claim', hello), null);
+      } else await evaluate(db, node, stage, source, expected);
       await see('#result', expected.at(-1) === 'ok' ? '已完成' : '答案错误');
       await el('#send:enabled').waitFor();
+      assert.equal(await el('#code').inputValue(), edit ?? source);
+      assert.equal(await el('#report-source').isVisible(), !!edit);
     };
-    await run('dev', wrong, ['ok', 'wrong']);
+    await run('dev', wrong, ['ok', 'wrong'], correct);
+    await el('#code').fill(wrong);
+    assert(await el('#report-source').isHidden());
     await see('#result', '-2 -1 -1 0');
+    await see('#result', '第 1 项内容不同');
+    assert.doesNotMatch(await el('#result').textContent(), /"runner"|"environment"|Local Docker/);
+    await see('#result', '中位耗时');
+    assert.equal(await el('#result .metrics').count(), 0);
     await see('#result .split pre', '4');
     assert.equal(await el('#result .split pre').first().textContent(), '2');
     await capture('wrong');
@@ -252,22 +314,56 @@ test('author, reviewer and participant: UI to Docker and leaderboard', async (t)
     await el('#result .split').scrollIntoViewIfNeeded();
     await capture('wrong-mobile');
     await page.setViewportSize({ width: 1440, height: 940 });
-    await run('official', wrong, ['wrong']);
+    // Pressing a submit button blurs the editor before mouseup. A height change
+    // here can move the button out from under the pointer and lose the click.
+    const blurShift = await page.evaluate(() => {
+      const code = document.querySelector('#code');
+      code.focus();
+      const height = code.offsetHeight;
+      code.blur();
+      const shift = code.offsetHeight - height;
+      code.focus();
+      return shift;
+    });
+    assert.equal(blurShift, 0);
+    await run('official', wrong, ['wrong'], correct);
+    await see('#result', '复查边界条件');
+    assert.doesNotMatch(await el('#result').textContent(), /第 1 项|测试点 #/);
     assert(!/98761|actual:|"details"/.test(await el('#result').textContent()));
     await see('#result', '已处理 1/2');
+    assert.equal(await el('#revisions option').count(), 2);
+    assert.match(await el('#revisions option').first().textContent(), /正式 · Python · 答案错误/);
     await page.keyboard.press('Escape');
     await el('[data-action=job]').first().click();
     await see('#history', '答案错误');
     await click('#save');
-    assert.equal(await el('#code').inputValue(), wrong);
-    await el('#code').fill(correct);
+    await see('#revision-diff', '− 4 │     n=n+1 if y>x else 1');
+    await see('#revision-diff', '+ 4 │     n=n+1 if y>=x else 1');
+    assert.equal(await el('#code').inputValue(), correct);
+    await capture('revision');
+    await page.setViewportSize({ width: 390, height: 900 });
+    await el('#revision-preview').scrollIntoViewIfNeeded();
+    await capture('revision-mobile');
+    await page.setViewportSize({ width: 1440, height: 940 });
+    await click('#run');
+    await see('#issue', '请先选择保留草稿');
+    await click('#keep-draft');
+    assert.equal(await el('#code').inputValue(), correct);
     await run('dev', correct, ['ok', 'ok']);
     await run('official', correct, ['ok', 'ok']);
+    await see('#result .metrics', '加权耗时');
+    await see('#result', '暂无同场');
+    const baseline = await el('#result .actions code').textContent();
+    await see('#result', '累计重试 1 次');
+    await see('#result', '已处理的测试点来自 2 个节点');
+    assert.equal(await el('#result .dispatch').count(), 0);
+    assert.doesNotMatch(await el('#result').textContent(), /Local Docker|handoffs|environment/);
+    assert.doesNotMatch(await el('#result').textContent(), /正在重评|执行中|未按时回报|98761/);
     await capture('accepted');
     await click('#ranking');
     await see('main', '排行榜');
-    await see('tbody', 'member');
-    assert.equal(await el('tbody tr').count(), 1);
+    await see('main tbody', 'member');
+    assert.equal(await el('main tbody tr').count(), 1);
     await click('[data-action=source]');
     await see('#file-code', 'best=max');
     assert.equal(await el('#file-code').textContent(), correct);
@@ -276,6 +372,59 @@ test('author, reviewer and participant: UI to Docker and leaderboard', async (t)
     await click('#restore');
     await see('.match', '修改提交');
     assert.equal(await el('#code').inputValue(), correct);
+    assert.equal(await el('#revisions option').count(), 4);
+    await el('#revisions').selectOption({ index: 3 });
+    // Hold one real source response until a new edit has invalidated it.
+    await holdSources(page, 1);
+    await click('#restore');
+    await page.waitForFunction(() => !!window.releaseSource);
+    await click('#send');
+    await see('#issue', '正在读取历史提交');
+    await el('#code').fill(correct + '\n# still editing');
+    await page.evaluate(() => window.releaseSource());
+    assert.equal(await el('#code').inputValue(), correct + '\n# still editing');
+    assert(await el('#revision-preview').isHidden());
+    await click('#restore');
+    await see('#revision-diff', 'y>=x');
+    await el('#code').fill('# <img src=x>');
+    assert(await el('#revision-preview').isHidden());
+    await click('#restore');
+    await see('#revision-diff', '<img src=x>');
+    assert.equal(await el('#revision-diff img').count(), 0);
+    await click('#apply-revision');
+    assert.equal(await el('#code').inputValue(), wrong);
+    await click('#source-mode');
+    await el('#code').fill('{"language":');
+    await click('#restore');
+    await see('#revision-diff', '格式不完整');
+    await click('#keep-draft');
+    assert.equal(await el('#code').inputValue(), '{"language":');
+    await el('#language').selectOption('cpp');
+    assert.equal(JSON.parse(await el('#code').inputValue()).files['main.cpp'], 'int main() {}');
+    await click('#restore');
+    await see('#revision-diff', '格式不完整');
+    await click('#apply-revision');
+    assert.equal(await el('#code').inputValue(), wrong);
+    await see('#quota', '已用 4/');
+    const revised = correct + '\n# second accepted version';
+    await el('#code').fill(revised);
+    await run('official', revised, ['ok', 'ok']);
+    await see('#result .metrics', '历史最佳');
+    await see('#result .metrics', '持平');
+    assert.equal(await el('#result .metrics small').count(), 4);
+    assert((await el('#result .metrics small').allTextContents()).every((id) => id === baseline));
+    await el('#result [aria-label="评测指标"]').scrollIntoViewIfNeeded();
+    await capture('comparison');
+    await page.setViewportSize({ width: 390, height: 900 });
+    await el('#result [aria-label="评测指标"]').scrollIntoViewIfNeeded();
+    await capture('comparison-mobile');
+    await page.setViewportSize({ width: 1440, height: 940 });
+    await checkVersions({ page, el, click, see, capture, baseline, revised, correct });
+    await page.goto(origin + '/');
+    await click('[data-action=submit]');
+    assert.equal(await el('#code').inputValue(), '');
+    await el('#language').selectOption('cpp');
+    assert.equal(await el('#code').inputValue(), '');
     await page.keyboard.press('Escape');
 
     // The first shard is not the full dataset. Only the last review can warn
@@ -294,7 +443,41 @@ test('author, reviewer and participant: UI to Docker and leaderboard', async (t)
       problem: { code: 'Split', title: '分片审核', type: 'standard', statement: '分片题', shards },
     });
     await login('subject-A');
+    await click('nav [data-id=lab]');
+    const runPoint = (op, data) => call(db, node, op, data);
+    await checkExperiment({ page, el, click, see, capture, node, hello, run: runPoint });
+    await el('[data-action=job]').filter({ hasText: baseline }).click();
+    await see('#history .dispatch', '租约到期');
+    assert.equal(await el('.dispatch tbody tr').count(), 3);
+    assert.match(await el('.dispatch p').textContent(), /Local Docker 1 .*→ Local Docker 3 .*1 次/);
+    await capture('dispatch');
+    await page.setViewportSize({ width: 390, height: 900 });
+    await capture('dispatch-mobile');
+    await page.keyboard.press('Escape');
+    await page.setViewportSize({ width: 1440, height: 940 });
+    await click('nav [data-id=nodes]');
+    await see('main', '算力节点 · 0 执行中');
+    const [arena] = await db.list('arena', project.id);
+    const live = await arenaApi(db, { ...admin, name: 'Reviewer' }, 'submit', {
+      arena: arena.id,
+      stage: 'dev',
+      language: 'python',
+      files: { 'main.py': correct },
+    });
+    const point = await call(db, node, 'claim', hello);
+    assert.equal(point.job, live.id);
+    await see('main', '算力节点 · 1 执行中');
+    await click(`[data-action=job][data-id="${live.id}"]`);
+    await see('#history .dispatch', '执行中');
+    await see('#history .dispatch', 'Local Docker 1');
+    assert(!(await el('#history').textContent()).includes(point.token));
+    await arenaApi(db, admin, 'cancel', { id: live.id });
+    await see('#history', '已取消');
+    assert.equal(await el('#history .dispatch').count(), 0);
+    await page.keyboard.press('Escape');
     await click('nav [data-id=problems]');
+    assert.equal(await call(db, node, 'claim', hello), null);
+    await checkTimingDraft({ page, el, click, see, capture });
     await click(`[data-action=publish][data-id="${split.id}"]`);
     await see('#title', '审核分片 1 / 2');
     assert.equal(await el('.coverage').count(), 0);

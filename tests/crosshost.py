@@ -154,11 +154,16 @@ def linux_peer():
         peer_rpc(work, image, incoming, outgoing)
 
 
-def bundle():
+def bundle(*, include_lan=False, include_startup=False):
     buf = io.BytesIO()
+    modules = ("__init__", "__main__", "calibration", "guest", "judge", "sandbox")
+    if include_lan:
+        modules += ("lan", "io_profile")
     with zipfile.ZipFile(buf, "w") as archive:
-        for module in ("__init__", "__main__", "calibration", "guest", "judge", "sandbox"):
-            name = f"runner/{module}.py"
+        names = [f"runner/{module}.py" for module in modules]
+        if include_startup:
+            names.extend(("tests/__init__.py", "tests/startup_profile.py"))
+        for name in names:
             path = ROOT / name
             if path.resolve() != path:
                 raise ValueError("unexpected runner module path")

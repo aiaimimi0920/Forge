@@ -25,11 +25,14 @@ function progress(v) {
   const dispatch = v.inFlight
     ? `${v.inFlight} 个节点执行中`
     : (waiting[v.waiting] ?? '正在确认本地节点状态…');
-  const hint = v.overdue
-    ? `${esc(v.overdue)} 个测试点未按时回报，等待调度器检查重试次数并决定是否重派。`
-    : v.renewalSeconds
-      ? `有测试点待续约，最短剩余 ${esc(v.renewalSeconds)} 秒。无需重新提交。`
-      : '';
+  const hint = [
+    v.retrying && `${esc(v.retrying)} 个测试点正在重评。`,
+    v.overdue && `${esc(v.overdue)} 个测试点未按时回报，等待调度器检查重试次数并决定是否重派。`,
+    v.infraPending && `${esc(v.infraPending)} 个测试点遇到执行环境异常，等待重派。`,
+    v.renewalSeconds && `有测试点待续约，最短剩余 ${esc(v.renewalSeconds)} 秒。无需重新提交。`,
+  ]
+    .filter(Boolean)
+    .join(' ');
   return `<p>${phase} · ${esc(languages[v.currentLanguage])} · ${dispatch}</p>${hint ? `<p class="dim">${hint}</p>` : ''}`;
 }
 
@@ -40,7 +43,8 @@ export function draftRow(d, admin) {
     d.published ? '有发布记录' : '未发布',
     btn('draft', '编辑', d.id) +
       btn('verifydraft', d.verification ? '验题报告' : '参考解验题', d.id) +
-      (admin ? btn('publish', '审核发布', d.id) : ''),
+      (admin ? btn('publish', '审核发布', d.id) : '') +
+      (admin && d.verification ? btn('timingdraft', '另建计时副本', d.id) : ''),
   ];
 }
 
@@ -128,6 +132,11 @@ export async function openVerification(id, refresh, restart = false) {
   if (d.report && (!restart || active(d.report) || published))
     return showReport(id, d.report, refresh, published, canLocate);
   if (published) return modal('参考解验题', '当前内容已经发布，请编辑并保存新草稿后再验题。');
+  if (d.problem.node || d.problem.repeat > 1)
+    return modal(
+      '参考解验题',
+      '固定节点或重复计时的题目不支持草稿验题。请在未固定节点、单次运行的原草稿上验证正确性。',
+    );
   const modes = d.problem.languages.map((l) => [l, languages[l] + ' · ' + entry[l]]);
   modes.push(['json', '完整解法 JSON（多文件、SDK 或参数）']);
   modal(

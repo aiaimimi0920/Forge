@@ -10,6 +10,9 @@ from importlib.resources import files
 GUEST = files(__package__).joinpath("guest.py").read_text(encoding="utf-8")
 DEFAULT = "rust:1.98.0-bookworm"
 cancelled = ContextVar("cancelled", default=None)
+timings = ContextVar("timings", default=None)
+STARTUP_SECONDS = 8
+STALLED_EXIT_SECONDS = 0.25
 # Optional operator-selected transport. Never derive this from a job or its image.
 docker_command = ContextVar("docker_command", default=lambda argv: argv)
 
@@ -59,7 +62,11 @@ class Sandbox:
         if self.cancel and self.cancel.is_set():
             raise Failure("infra", "lease lost")
         self.name = "forge-" + uuid.uuid4().hex
-        self.deadline = time.monotonic() + seconds + 8
+        self.mode = request["mode"]
+        self.started = time.monotonic()
+        self.ready = None
+        self.startup_expired = False
+        self.deadline = self.started + STARTUP_SECONDS
         self.lines = queue.Queue(maxsize=4)
         self.docker_env = docker_env()
         self.command = docker_command.get()
@@ -108,6 +115,11 @@ class Sandbox:
         )
         threading.Thread(target=self._collect, daemon=True).start()
         try:
+            if self._read() != b"ready\n":
+                raise Failure("infra", "invalid sandbox handshake")
+            self.ready = time.monotonic()
+            # Keep the original absolute wall limit, including startup and I/O.
+            self.deadline += seconds
             self.send(request)
         except BaseException:
             self.close()
@@ -127,49 +139,118 @@ class Sandbox:
         except BrokenPipeError as e:
             raise Failure("infra", "docker stdin") from e
 
-    def receive(self):
+    def _remaining(self):
+        if self.cancel and self.cancel.is_set():
+            raise Failure("infra", "lease lost")
+        remaining = self.deadline - time.monotonic()
+        if remaining > 0:
+            return remaining
+        if self.ready is None:
+            self.startup_expired = True
+            raise Failure("infra", "sandbox startup deadline exceeded")
+        # Builds have no independent guest timer. For run/talk, only the
+        # trusted guest can attest to a program time violation.
+        if self.mode == "build":
+            raise Failure("timeout", "build deadline exceeded")
+        raise Failure("infra", "sandbox response deadline exceeded")
+
+    def _read(self):
         while True:
-            if self.cancel and self.cancel.is_set():
-                raise Failure("infra", "lease lost")
-            remaining = self.deadline - time.monotonic()
-            if remaining <= 0:
-                raise Failure("timeout")
             try:
-                data = self.lines.get(timeout=min(1, remaining))
+                data = self.lines.get(timeout=min(1, self._remaining()))
+                # A queued frame must not revive a lost lease or a late startup.
+                self._remaining()
                 break
             except queue.Empty:
                 continue
         if not data:
-            rc = self.proc.wait(timeout=5)
-            raise Failure("memory" if rc == 137 else "infra", "sandbox exit " + str(rc))
-        result = json.loads(data)
+            # EOF before ready is already a launch failure. Let close() own the
+            # only shutdown wait; the Docker client may still be running.
+            rc = self.proc.poll() if self.ready is None else self.proc.wait(timeout=5)
+            if rc is None:
+                raise Failure("infra", "sandbox closed before ready")
+            oom = self.ready is not None and rc == 137
+            raise Failure("memory" if oom else "infra", "sandbox exit " + str(rc))
+        return data
+
+    def receive(self):
+        result = json.loads(self._read())
+        if not isinstance(result, dict):
+            raise Failure("infra", "invalid sandbox response")
         if result.get("status", "ok") != "ok":
             raise Failure(result["status"], result.get("error", ""))
         return result
 
-    def close(self):
-        try:
-            self.proc.stdin.close()
-        except BrokenPipeError:
-            pass
-        try:
-            self.proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
+    def _force_exit(self, started):
+        # A cancelled launch can race Docker's create/start. On that one specific
+        # miss, allow the client to exit on EOF before retrying the exact name.
+        # Share the original 15s command and 10s client budgets across attempts.
+        command_budget = 15
+        for attempt in (1, 2):
             result = subprocess.run(
                 self.command(["docker", "kill", self.name]),
                 capture_output=True,
                 stdin=subprocess.DEVNULL,
-                timeout=15,
+                timeout=command_budget,
                 check=False,
                 env=self.docker_env,
             )
-            if (
-                self.proc.wait(timeout=10)
+            killed = time.monotonic()
+            missing = result.returncode and b"No such container" in result.stderr
+            race = (
+                self.ready is None
                 and result.returncode
-                and b"No such container" not in result.stderr
-            ):
+                and (missing or b"is not running" in result.stderr)
+            )
+            if attempt == 1 and race and killed - started < 15:
+                command_budget = 15 - (killed - started)
+                try:
+                    self.proc.wait(timeout=2)
+                    return killed, attempt
+                except subprocess.TimeoutExpired:
+                    continue
+            rc = self.proc.wait(timeout=8 if attempt == 2 else 10)
+            if rc and result.returncode and not (missing or race):
+                self.proc.stdout.close()
                 raise Failure("infra", "container cleanup failed")
+            return killed, attempt
+
+    def close(self):
+        closing = time.monotonic()
+        try:
+            self.proc.stdin.close()
+        except BrokenPipeError:
+            pass
+        # No handshake means no payload, including when renewal failed. Give the
+        # supervisor a short chance to notice EOF before targeting this container.
+        grace = STALLED_EXIT_SECONDS if self.ready is None else 5
+        forced = None
+        try:
+            self.proc.wait(timeout=grace)
+        except subprocess.TimeoutExpired:
+            forced = time.monotonic()
+            killed, attempts = self._force_exit(forced)
         self.proc.stdout.close()
+        trace = timings.get()
+        if trace is not None:
+            ready = self.ready if self.ready is not None else closing
+            closed = time.monotonic()
+            sample = dict(
+                mode=self.mode,
+                ready=self.ready is not None,
+                startupMs=round((ready - self.started) * 1000),
+                requestMs=round((closing - ready) * 1000),
+                cleanupMs=round((closed - closing) * 1000),
+            )
+            if self.ready is None:
+                sample["startupExpired"] = self.startup_expired
+            if forced is not None:
+                sample.update(
+                    killAttempts=attempts,
+                    killMs=round((killed - forced) * 1000),
+                    reapMs=round((closed - killed) * 1000),
+                )
+            trace.append(sample)
 
     def __enter__(self):
         return self

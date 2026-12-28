@@ -3,12 +3,18 @@ import { key, label, lang, contest, submission, identity } from './schema.js';
 import { schedule, checkAncestor, lineage } from './seasons.js';
 import { page, upload, shard, draftProblem, snapshot, readableCases } from './datasets.js';
 import { ensure, digest, secret } from './db.js';
+import { monitoredTasks, watchWindow } from './research-watch.js';
 import { board } from './score.js';
 import { checkSource } from './source.js';
 import { verifyApi, checkIdle, verificationView } from './verification.js';
 import { makeJob, visibleJob, validCalibration } from './scheduler.js';
+import { jobProgress } from './progress.js';
+import { dispatchReport, executionSummary } from './execution.js';
+import { compareTiming, timingDraft } from './timing.js';
+import { experimentApi } from './experiments.js';
 import { dispatch, monitoredFleet, scopes } from './fleet.js';
 const one = z.strictObject({ id: key }),
+  jobPage = page.extend({ poll: z.boolean().optional() }),
   scope = z.strictObject({ project: key });
 export const admin = (u) => ensure(u.role === 'admin');
 export const member = (u, s) =>
@@ -23,6 +29,11 @@ export function canRead(j, u, a) {
           (a.sharing === 'delayed' && a.end && a.end <= Date.now()))))
   );
 }
+function checkAdmission(a, u) {
+  const now = Date.now();
+  ensure(now >= a.start && (!a.end || now < a.end) && !a.frozen, '竞赛尚未开始或已冻结', 409);
+  ensure((a.counts[u.id] || 0) < a.limit, '已达提交上限', 429);
+}
 export async function enqueue(db, u, data, task) {
   const src = submission.parse(data),
     a = await db.get('arena', src.arena);
@@ -30,13 +41,11 @@ export async function enqueue(db, u, data, task) {
   const v = await db.get('version', a.version),
     p = await db.read(v.hash);
   checkSource(p, src);
-  ensure(Date.now() >= a.start && (!a.end || Date.now() < a.end) && !a.frozen, '竞赛尚未开始或已冻结', 409);
+  checkAdmission(a, u);
   for (const parent of src.parents) {
     const j = await db.get('job', parent);
     await checkAncestor(db, u, j, a, canRead);
   }
-  a.counts[u.id] = (a.counts[u.id] || 0) + 1;
-  ensure(a.counts[u.id] <= a.limit, '已达提交上限', 429);
   const job = makeJob(
     db,
     a,
@@ -46,8 +55,14 @@ export async function enqueue(db, u, data, task) {
     await db.put({ language: src.language, files: src.files, params: src.params }),
     p,
   );
-  if (task) task.jobs.push(job.id);
-  await db.save(job, a, ...(task ? [task] : []));
+  if (task) job.watch = watchWindow(p.timeMs, p.repeat);
+  try {
+    await db.saveSubmission(job, task && { ...task, jobs: [...task.jobs, job.id] });
+  } catch (e) {
+    // Diagnose only confirmed rollbacks. Never replay a possibly committed submission.
+    if (e.status === 409) checkAdmission(await db.get('arena', a.id), u);
+    throw e;
+  }
   return visibleJob(job, u);
 }
 const safeIdentity = ({ digest, subject, ...i }) => ({ ...i, canRotate: !!digest && !i.revoked });
@@ -62,6 +77,8 @@ async function workspaceRows(db, project, user, inside) {
     draft: [],
     package: [],
     task: [],
+    director: [],
+    experiment: [],
     pool: [],
   };
   const kinds =
@@ -76,10 +93,13 @@ async function workspaceRows(db, project, user, inside) {
        SELECT id,scope,kind,rev,created,data,NULL AS completed FROM parent
        UNION ALL
        SELECT id,scope,kind,rev,created,
-       CASE WHEN kind='job' THEN json_remove(data,'$.leases','$.checks','$.parts','$.attempts') ELSE data END AS data,
+       CASE WHEN kind='job' THEN json_remove(data,'$.leases','$.checks','$.parts','$.attempts','$.handoffs','$.startupTimeouts')
+         WHEN kind='experiment' THEN json_object('state',json_extract(data,'$.state'),'watch',json_extract(data,'$.watch'))
+         ELSE data END AS data,
        CASE WHEN kind='job' THEN (SELECT count(*) FROM json_each(records.data,'$.parts')) END AS completed
      FROM records WHERE scope=(SELECT id FROM parent WHERE ? OR json_extract(data,'$.public')=1)
        AND kind IN (SELECT value FROM json_each(?))
+       AND (kind!='experiment' OR (json_extract(data,'$.task') IS NOT NULL AND json_extract(data,'$.state') IN ('queued','running')))
        AND (?='admin' OR kind IN ('version','arena') OR
          (json_extract(data,'$.owner')=? AND (kind!='job' OR json_extract(data,'$.stage')!='final')))
      ORDER BY kind,created`,
@@ -105,6 +125,14 @@ async function workspaceRows(db, project, user, inside) {
 export async function arenaApi(db, u, op, x) {
   if (['verifydraft', 'verification', 'cancelverify'].includes(op)) return verifyApi(db, u, op, x);
   if (op === 'dispatch') return dispatch(db, u, x);
+  if (['experiments', 'startexperiment', 'experiment', 'cancelexperiment', 'researchnodes'].includes(op)) {
+    admin(u);
+    return experimentApi(db, u, op, x);
+  }
+  if (op === 'timingnodes' || op === 'timingdraft') {
+    admin(u);
+    return timingDraft(db, u, op, x);
+  }
   const get = (kind) => db.get(kind, one.parse(x).id);
   if (op === 'projects') {
     if (!u.subject) return (await db.list('project')).filter((p) => member(u, p.id) || p.public);
@@ -165,6 +193,8 @@ export async function arenaApi(db, u, op, x) {
       draft: drafts,
       package: packages,
       task: tasks,
+      director: sessions,
+      experiment: pairs,
       pool: pools,
     } = await workspaceRows(db, project, u, inside);
     const visible = versions
@@ -191,7 +221,7 @@ export async function arenaApi(db, u, op, x) {
             .filter((b) => u.role === 'admin' || b.owner === u.id)
             .map((b) => (u.role === 'admin' ? b : { ...b, validation: { final: b.validation.final } }))
         : [],
-      tasks: u.role === 'admin' ? tasks.map(({ ticket, ...t }) => t) : [],
+      tasks: u.role === 'admin' ? monitoredTasks(tasks, sessions, arenas, jobs, pairs) : [],
       cloud: pools[0],
     };
   }
@@ -335,7 +365,7 @@ export async function arenaApi(db, u, op, x) {
     ensure(member(u, a.scope) || (v.public && (await db.get('project', a.scope)).public));
     const rows = await db
       .sql(
-        "SELECT id,created,json_extract(data,'$.scores') AS scores,json_extract(data,'$.name') AS name,json_extract(data,'$.language') AS language FROM records WHERE kind='job' AND json_extract(data,'$.arena')=? AND json_extract(data,'$.stage')='official' AND json_extract(data,'$.state')='done' ORDER BY created",
+        "SELECT id,created,json_extract(data,'$.scores') AS scores,json_extract(data,'$.name') AS name,json_extract(data,'$.language') AS language FROM records WHERE kind='job' AND json_extract(data,'$.arena')=? AND json_extract(data,'$.stage')='official' AND json_extract(data,'$.state')='done' ORDER BY created,id",
         a.id,
       )
       .all();
@@ -345,22 +375,47 @@ export async function arenaApi(db, u, op, x) {
     );
   }
   if (op === 'lineage') return lineage(db, u, one.parse(x).id, canRead);
+  if (op === 'timing') {
+    const { base, candidate } = z.strictObject({ base: key, candidate: key }).parse(x);
+    ensure(u.role !== 'guest');
+    const jobs = await Promise.all([base, candidate].map((id) => db.get('job', id)));
+    // Shared source access does not grant access to another entrant's execution history.
+    ensure(jobs.every((j) => member(u, j.scope) && (u.role === 'admin' || u.id === j.owner)));
+    return compareTiming(db, ...jobs);
+  }
   if (['job', 'cancel', 'source', 'final', 'archive'].includes(op)) {
-    const { id, offset, limit } = (op === 'job' ? page : one).parse(x);
+    const { id, offset, limit, poll } = (op === 'job' ? jobPage : one).parse(x);
     const j = await db.get('job', id),
       a = await db.get('arena', j.arena);
     ensure(canRead(j, u, a) && (j.stage !== 'final' || u.role === 'admin'));
     if (op === 'source') return db.read(j.source);
     if (op === 'job') {
       const out = visibleJob(j, u);
+      if (poll) {
+        if (u.role === 'admin' || j.owner === u.id) {
+          const now = Date.now();
+          if (j.state === 'queued') out.queueMs = Math.max(0, now - j.created);
+          else if (j.queueMs != null) out.queueMs = j.queueMs;
+          out.progress = await jobProgress(db, j, now);
+          const execution = j.execution ?? executionSummary(j);
+          if (execution) out.execution = execution;
+          if (u.role === 'admin') {
+            const report = await dispatchReport(db, j, now);
+            if (report) out.dispatch = report;
+          }
+        }
+        // Polling ignores partial details; fetch the requested page only at completion.
+        if (['queued', 'running'].includes(j.state)) return out;
+      }
       if (u.role === 'admin' || j.stage === 'dev') {
         out.next = offset + limit < out.completed ? offset + limit : null;
         out.details = await Promise.all(
           Object.entries(j.parts)
             .slice(offset, offset + limit)
-            .map(async ([index, { detail, ...part }]) => ({
+            .map(async ([index, { detail, runner, environment, ...part }]) => ({
               index: Number(index),
               ...part,
+              ...(u.role === 'admin' ? { runner, environment } : {}),
               ...(await db.read(detail)),
             })),
         );

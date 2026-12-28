@@ -1,17 +1,21 @@
-import { api, modal, field, show, esc, short, download, diff, json } from './ui.js';
+import { api, modal, field, show, esc, short, download, json } from './ui.js';
+import { openComparison } from './compare.js';
 import { authorProblem, review } from './author.js';
 import { coverageReview } from './coverage.js';
 import { openVerification, verificationInfo } from './verification.js';
 import { openWorkbench, openReport, openSource } from './solve.js';
 import { configureNode } from './fleet.js';
-import { agentReport } from './research.js';
+import { agentReport, bindRetest, screenReport, retestDetail } from './research.js';
+import { openRelay, relayReport } from './relay.js';
+import { openPreflight } from './preflight.js';
+import { openResearchStatus } from './research-status.js';
 const picker = (key, label, items) => field(key, label, null, items);
 export async function commands(name, id, context) {
   const { w, project, projects, refresh, go } = context;
   const mutate = async (op, data) => {
     const r = await api(op, data);
     if (op === 'arena') await go('arena', r.id);
-    else if (op === 'draft' || op === 'publish') await go('problems');
+    else if (['draft', 'publish', 'timingdraft'].includes(op)) await go('problems');
     else await refresh(op === 'project' ? r.id : project);
     return r;
   };
@@ -30,6 +34,28 @@ export async function commands(name, id, context) {
       '创建项目',
     );
   if (name === 'draft') return authorProblem(id, w.project, mutate);
+  if (name === 'timingdraft') {
+    const { title, rev, nodes, points } = await api('timingnodes', { id });
+    if (!nodes.length)
+      return show(
+        '暂无可用计时节点',
+        '请检查本地节点是否在线、受信任、未暂停，并支持题目全部语言、环境和内存要求。',
+      );
+    return form(
+      '另建计时副本',
+      `<p>来源：${esc(title)} · 修订 ${rev} · ${points} 个测试点</p>` +
+        field('title', '副本名称', `计时 · ${Array.from(title).slice(0, 55).join('')}`) +
+        picker(
+          'node',
+          '固定本地节点',
+          nodes.map((n) => [n.id, `${n.name} · ${short(n.id)} · ${n.busy ? '执行中' : '空闲'}`]),
+        ) +
+        '<label>每点计时次数（3–10）<input type="number" name="repeat" min="3" max="10" required value="3"></label>' +
+        '<p class="dim">只创建私有草稿，不继承验题报告，不自动发布或执行。审核发布并另开场次后，所有提交仅在所选节点运行；节点离线会等待。重复运行增加评测时间，不含校准和预热。</p>',
+      ({ title, node, repeat }) => mutate(name, { id, rev, title, node, repeat: Number(repeat) }),
+      '创建私有草稿',
+    );
+  }
   if (name === 'fixcase') {
     const [draft, run] = id.split(':');
     return authorProblem(draft, w.project, mutate, run);
@@ -48,7 +74,7 @@ export async function commands(name, id, context) {
         reviewed[i] = block.cases.map(({ tier }) => ({ tier }));
         return form(
           '审核分片 ' + (i + 1) + ' / ' + d.problem.shards.length,
-          (last ? report + coverageReview(reviewed.flat(), !!report) : '') +
+          (last ? report + coverageReview(reviewed.flat(), !!report, d.problem) : '') +
             '<pre>' +
             esc(json(d.problem)) +
             '</pre><pre>' +
@@ -240,6 +266,7 @@ export async function commands(name, id, context) {
       },
       '确认签发',
     );
+  if (name === 'relay') return openRelay(w, mutate);
   if (name === 'research') {
     const jobs = w.jobs.filter((j) => j.stage === 'official' && j.state === 'done');
     const starts = w.arenas
@@ -250,7 +277,7 @@ export async function commands(name, id, context) {
           .languages.map((language) => [a.id + ':' + language, '从题面开始 · ' + a.title + ' / ' + language]),
       );
     if (!jobs.length && !starts.length) return show('暂无起点', '请先创建竞赛。');
-    return form(
+    form(
       '新建研发任务',
       picker('base', '起点 · 从题面开始仅适用于 agent', [
         ...jobs.map((j) => [j.id, short(j.id) + ' / ' + j.name]),
@@ -278,11 +305,21 @@ export async function commands(name, id, context) {
         picker('repairFailures', '失败源码反馈（仅 agent）', [
           ['off', '关闭 · 只反馈失败类型'],
           ['on', '允许研发服务读取该身份上次失败的源码以便修正'],
-        ]),
+        ]) +
+        picker('autoRetest', '固定节点自动复测', [
+          ['off', '关闭'],
+          ['on', '开启 · 按耗时筛选候选'],
+        ]) +
+        '<div id="retest-options"></div>',
       (d) => {
         const [id, language] = d.base.split(':');
         if (language && d.strategy !== 'agent') throw Error('从题面开始请选择 agent 策略');
         const config = JSON.parse(d.config);
+        if (Object.hasOwn(config, 'retest')) throw Error('请在下方设置自动复测，不要在参数中重复设置');
+        if (d.autoRetest === 'on') {
+          if (!d.retestNode) throw Error('请先选择可用的复测节点');
+          config.retest = { node: d.retestNode, limit: Number(d.retestLimit) };
+        }
         if (Object.hasOwn(config, 'repairFailures'))
           throw Error('请在下方选择失败源码反馈，不要在参数中重复设置');
         if (d.repairFailures === 'on' && d.strategy !== 'agent')
@@ -298,25 +335,22 @@ export async function commands(name, id, context) {
       },
       '创建任务',
     );
+    return bindRetest(jobs, project);
   }
+  if (name === 'retestDetail') return retestDetail(id);
+  if (name === 'researchcheck') return openPreflight(id, w);
+  if (name === 'researchstatus') return openResearchStatus(id);
   if (name === 'task') {
     const { ticket, ...t } = w.tasks.find((t) => t.id === id);
-    if (t.strategy === 'agent') return modal('研发轮次与修正记录', agentReport(t, w.jobs));
+    if (t.strategy === 'agent')
+      return modal(
+        '研发轮次与修正记录',
+        (t.relay ? relayReport(t, w.jobs) : '') + agentReport(t, w.jobs, w.people),
+      );
+    if (t.screen) return modal('研发轮次与复测记录', screenReport(t));
     return show('实验历史与敏感性', t);
   }
-  if (name === 'compare') {
-    const rows = w.jobs.map((j) => [j.id, short(j.id) + ' / ' + j.name]);
-    return form(
-      '版本对比',
-      picker('a', '基准', rows) + picker('b', '候选', [...rows].reverse()),
-      async (d) => {
-        const [a, b] = await Promise.all([d.a, d.b].map((id) => api('source', { id })));
-        const scores = [d.a, d.b].map((id) => w.jobs.find((j) => j.id === id).scores);
-        show('源码与指标差异', json(scores) + '\n' + diff(json(a), json(b)));
-      },
-      '比较',
-    );
-  }
+  if (name === 'compare') return openComparison(context);
   if (name === 'export') return download('forge-' + id + '.json', await api(name, { id }));
   if (name === 'lineage') {
     const { nodes, truncated } = await api(name, { id });

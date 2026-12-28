@@ -30,6 +30,9 @@ def set_limits():
 
 def main():
     set_limits()
+    # Only the trusted supervisor owns this stream. Do not accept a payload
+    # until the host has observed that the container actually started.
+    print("ready", flush=True)
     request = json.loads(sys.stdin.buffer.readline())
     os.chdir("/tmp")
     os.mkdir("work", 0o755)
@@ -90,11 +93,13 @@ def main():
     os.environ["FORGE_PARAMS"] = json.dumps(request.get("params", {}))
     import threading
 
+    limit = request.get("timeMs", 30000)
+
     def expired():
-        emit(status="timeout")
+        emit(status="timeout", error="program time limit exceeded")
         os._exit(0)
 
-    timer = threading.Timer(request.get("timeMs", 30000) / 1000, expired)
+    timer = threading.Timer(limit / 1000, expired)
     timer.daemon = True
     start = time.monotonic()
     child = subprocess.Popen(
@@ -142,6 +147,9 @@ def main():
     rc = child.wait()
     timer.cancel()
     elapsed = (time.monotonic() - start) * 1000
+    # The timer thread may itself have been descheduled on a busy host.
+    if elapsed > limit:
+        expired()
     stats = resource.getrusage(resource.RUSAGE_CHILDREN)
     emit(
         status="ok" if rc == 0 else ("memory" if rc == -9 else "runtime"),
