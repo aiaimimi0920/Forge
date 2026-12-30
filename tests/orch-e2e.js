@@ -328,19 +328,19 @@ async function test(otter) {
     });
   }
   await c.drain();
-  if (bulk) {
-    assert.ok(transferred && receipts.some((r) => r.index === 0 && r.status === 'ok' && r.blocks === 1));
-    console.log('PASS 10 MiB random input verified inside sandbox, one task per point');
-  }
-  assert.ok(receipts.some((e) => e.hit));
   const successful = receipts.filter((e) => e.status === 'ok');
   assert.equal(successful.length, points > 2 ? points : 4);
+  if (bulk) {
+    assert.ok(transferred && successful.every((r) => r.blocks === 1));
+    console.log('PASS 10 MiB random input verified inside sandbox, one task per attempt');
+  }
+  assert.ok(successful.some((e) => e.hit));
   assert.ok(successful.every((e) => e.samples.length === 1 && e.samples[0].mode === 'run'));
   if (slots > 1 && !otter && policies.length === 1) assert.ok(peak > 1 && overlap, 'parallel evaluation');
   if (slots > 1 && !otter && policies.length === 1 && points > 2)
     assert.ok(batches > 0, 'atomic reservation');
   if (policies.length === 1 && slots === 1 && points === 2)
-    assert.equal(receipts.filter((e) => e.hit).length, 3);
+    assert.equal(successful.filter((e) => e.hit).length, 3);
   if (policies.length > 1)
     assert.equal(
       new Set(
