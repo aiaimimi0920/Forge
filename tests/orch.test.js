@@ -4,7 +4,7 @@ import { digest, secret } from '../server/db.js';
 import worker from '../server/index.js';
 import { setup } from './database.js';
 
-async function fixture(t) {
+async function fixture(t, ctx) {
   const { env, db } = setup(t),
     blobs = new Map();
   env.STORE = {
@@ -20,6 +20,7 @@ async function fixture(t) {
         body: JSON.stringify(data),
       }),
       env,
+      ctx,
     );
   const admin = async (op, data) => {
     const r = await send(op, data);
@@ -45,13 +46,32 @@ async function fixture(t) {
   return { send, admin, node, post, project, db, env };
 }
 test('controller fencing, conditional sync and durable recovery of attached submissions', async (t) => {
-  const { admin, post, project, node } = await fixture(t);
+  const pending = [],
+    requests = [];
+  const { admin, post, project, node } = await fixture(t, { waitUntil: (p) => pending.push(p) });
+  const wake = `orch_wake_${'a'.repeat(64)}.${project}.${'b'.repeat(43)}`;
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    requests.push({ url, options });
+    return new Response(null, { status: 204 });
+  });
   let now = Date.now();
   t.mock.method(Date, 'now', () => now);
   const first = crypto.randomUUID(),
     second = crypto.randomUUID();
   const sync = (leader) =>
-    post({ op: 'sync', nodes: [{ ...node, slots: 2, hourlyMicros: 3600000, heartbeat: now }], leader });
+    post({ op: 'sync', nodes: [{ ...node, slots: 2, hourlyMicros: 3600000, heartbeat: now }], leader, wake });
+  assert.equal((await post({ op: 'sync', leader: first, wake })).status, 422);
+  assert.equal(
+    (
+      await post({
+        op: 'sync',
+        leader: first,
+        nodes: [node],
+        wake: wake.replace(project, crypto.randomUUID()),
+      })
+    ).status,
+    422,
+  );
   const { cursor } = await (await sync(first)).json();
   assert.deepEqual(await (await post({ op: 'sync', cursor, leader: first })).json(), {
     unchanged: true,
@@ -76,6 +96,12 @@ test('controller fencing, conditional sync and durable recovery of attached subm
     files: { 'main.py': 'print(4)' },
   });
   const snapshot = await (await post({ op: 'sync', cursor, leader: first })).json();
+  await Promise.all(pending);
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].url, 'https://orch.yamiyu.com/auth/application/notify');
+  assert.equal(requests[0].options.body, undefined);
+  assert.deepEqual(requests[0].options.headers, { Authorization: 'Bearer ' + wake });
+  assert.ok(!JSON.stringify(snapshot).includes(wake));
   const point = { job, index: 0, token: crypto.randomUUID() },
     begin = { ...point, op: 'begin', node: node.id, leader: first };
   for (const extra of [
@@ -102,6 +128,8 @@ test('controller fencing, conditional sync and durable recovery of attached subm
   assert.equal(recovered.jobs[0].leases[0].task, attach.task);
   assert.equal((await post({ ...point, op: 'renew', leader: first })).status, 409);
   assert.equal((await post({ ...point, op: 'renew', leader: second })).status, 200);
+  await Promise.all(pending);
+  assert.equal(requests.length, 1, 'controller must not notify itself');
 });
 test('project binding is not a user or admin credential, no browser or legacy execution APIs', async (t) => {
   const { send, admin, post, project, node, env } = await fixture(t);

@@ -1,4 +1,7 @@
 import json
+import hashlib
+import re
+import sqlite3
 import queue
 import subprocess
 import threading
@@ -16,6 +19,96 @@ startup_budget = ContextVar('startup_budget', default=STARTUP_SECONDS)
 STALLED_EXIT_SECONDS = 0.25
 # Optional operator-selected transport. Never derive this from a job or its image.
 docker_command = ContextVar("docker_command", default=lambda argv: argv)
+pool = ContextVar("pool", default=None)
+
+
+class SandboxPool:
+    """Only never-started containers. The ticket DB is private to the adapter, not the guest."""
+
+    def __init__(self, ledger, limit):
+        self.ledger = ledger
+        self.limit = limit
+        self.command = docker_command.get()
+        self.env = docker_env()
+
+    def _connect(self):
+        db = sqlite3.connect(self.ledger, timeout=2)
+        db.execute("CREATE TABLE IF NOT EXISTS tickets (id TEXT PRIMARY KEY, spec TEXT, expires INTEGER)")
+        return db
+
+    def _invoke(self, args):
+        return subprocess.run(self.command(["docker", *args]), stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10, env=self.env)
+
+    def _owned(self, cid, spec):
+        if not re.fullmatch('[a-f0-9]{64}', cid):
+            return False
+        fmt = '{{.State.Status}} {{.Name}} {{index .Config.Labels "forge.pool"}}'
+        result = self._invoke(['inspect', '--type=container', '--format', fmt, cid])
+        return result.returncode == 0 and bool(re.fullmatch(
+            r'created /forge-warm-[a-f0-9]{32} ' + re.escape(spec), result.stdout.decode('ascii').strip()))
+
+    def drain(self, *, expired_only=False):
+        db = self._connect()
+        try:
+            with db:
+                db.execute('BEGIN IMMEDIATE')
+                rows = db.execute('SELECT id, spec FROM tickets WHERE expires<=?',
+                                  (time.time() if expired_only else 2**62,)).fetchall()
+                db.executemany('DELETE FROM tickets WHERE id=?', [(cid,) for cid, _ in rows])
+        finally:
+            db.close()
+        for cid, spec in rows:
+            if self._owned(cid, spec) and self._invoke(['rm', cid]).returncode:
+                raise Failure('infra', 'sandbox pool cleanup failed')
+
+    def claim(self, args):
+        # Include the pinned daemon, complete guest source and every sandbox restriction.
+        spec = hashlib.sha256(json.dumps([self.env["DOCKER_HOST"], args]).encode()).hexdigest()
+        db = self._connect()
+        try:
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                row = db.execute("SELECT id FROM tickets WHERE spec=? AND expires>? AND length(id)=64 "
+                                 "ORDER BY expires LIMIT 1", (spec, time.time())).fetchone()
+                if row:
+                    db.execute("DELETE FROM tickets WHERE id=?", row)
+        finally:
+            db.close()
+        self.next_spec = (spec, args)
+        if row and self._owned(row[0], spec):
+            return row[0]
+        return None
+
+    def _replenish(self, spec, args):
+        self.drain(expired_only=True)
+        reservation = uuid.uuid4().hex
+        db = self._connect()
+        try:
+            with db:
+                db.execute('BEGIN IMMEDIATE')
+                count = db.execute('SELECT count(*) FROM tickets').fetchone()[0]
+                if count < self.limit:
+                    db.execute('INSERT INTO tickets VALUES(?,?,?)', (reservation, spec, time.time()+30))
+            if count >= self.limit:
+                return
+            created = self._invoke(['create', '--name', 'forge-warm-'+reservation, '--label', 'forge.pool='+spec, *args])
+            cid = created.stdout.decode('ascii').strip()
+            if created.returncode == 0 and re.fullmatch('[a-f0-9]{64}', cid):
+                try:
+                    with db:
+                        if db.execute('UPDATE tickets SET id=?,expires=? WHERE id=?',
+                                      (cid, time.time()+900, reservation)).rowcount == 1:
+                            return
+                except sqlite3.Error:
+                    self._invoke(['rm', cid])
+                    raise
+                self._invoke(['rm', cid])
+            else:
+                with db:
+                    db.execute('DELETE FROM tickets WHERE id=?', (reservation,))
+        finally:
+            db.close()
 
 
 def docker_env():
@@ -71,44 +164,46 @@ class Sandbox:
         self.lines = queue.Queue(maxsize=4)
         self.docker_env = docker_env()
         self.command = docker_command.get()
+        args = [
+            "--rm",
+            "-i",
+            "--pull=never",
+            "--network=none",
+            "--read-only",
+            "--pids-limit=48",
+            "--cpus=1",
+            "--memory=" + str(memory) + "m",
+            "--memory-swap=" + str(memory) + "m",
+            "--ulimit",
+            "nofile=128:128",
+            "--security-opt=no-new-privileges",
+            "--cap-drop=ALL",
+            "--cap-add=SETUID",
+            "--cap-add=SETGID",
+            "--tmpfs",
+            "/tmp:exec,nosuid,nodev,size=128m,mode=1777",
+            "--log-driver=none",
+            "--env",
+            "HOME=/tmp",
+            "--env",
+            "PYTHONHASHSEED=0",
+            "--entrypoint",
+            "python3",
+            image,
+            "-I",
+            "-B",
+            "-c",
+            GUEST,
+        ]
+        warm = pool.get().claim(args) if pool.get() else None
+        self.precreated = bool(warm)
+        if warm:
+            self.name = warm
+            argv = ['docker', 'start', '-a', '-i', warm]
+        else:
+            argv = ['docker', 'run', '--name', self.name, *args]
         self.proc = subprocess.Popen(
-            self.command(
-                [
-                    "docker",
-                    "run",
-                    "--name",
-                    self.name,
-                    "--rm",
-                    "-i",
-                    "--pull=never",
-                    "--network=none",
-                    "--read-only",
-                    "--pids-limit=48",
-                    "--cpus=1",
-                    "--memory=" + str(memory) + "m",
-                    "--memory-swap=" + str(memory) + "m",
-                    "--ulimit",
-                    "nofile=128:128",
-                    "--security-opt=no-new-privileges",
-                    "--cap-drop=ALL",
-                    "--cap-add=SETUID",
-                    "--cap-add=SETGID",
-                    "--tmpfs",
-                    "/tmp:exec,nosuid,nodev,size=128m,mode=1777",
-                    "--log-driver=none",
-                    "--env",
-                    "HOME=/tmp",
-                    "--env",
-                    "PYTHONHASHSEED=0",
-                    "--entrypoint",
-                    "python3",
-                    image,
-                    "-I",
-                    "-B",
-                    "-c",
-                    GUEST,
-                ]
-            ),
+            self.command(argv),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
@@ -119,6 +214,8 @@ class Sandbox:
             if self._read() != b"ready\n":
                 raise Failure("infra", "invalid sandbox handshake")
             self.ready = time.monotonic()
+            if pool.get():
+                threading.Thread(target=pool.get()._replenish, args=pool.get().next_spec, daemon=False).start()
             # A cold daemon may need longer to start. Never credit that extra
             # time to the submitted program or change the normal I/O allowance.
             self.deadline = max(self.started + STARTUP_SECONDS, self.ready) + seconds
@@ -246,6 +343,8 @@ class Sandbox:
             )
             if self.ready is None:
                 sample["startupExpired"] = self.startup_expired
+            if self.precreated:
+                sample['precreated'] = True
             if forced is not None:
                 sample.update(
                     killAttempts=attempts,

@@ -99,16 +99,44 @@ async function test(otter) {
     mkdirSync(dst, { recursive: true });
     const profiles = { standard: image };
     const path = join(dir, 'private' + i + '.json');
-    writeFileSync(path, JSON.stringify({ key, python, profiles, docker, dataOrigin: otter?.origin }), {
-      mode: 0o600,
-    });
+    writeFileSync(
+      path,
+      JSON.stringify({
+        key,
+        python,
+        profiles,
+        docker,
+        dataOrigin: otter?.origin,
+        sandboxPool: Number(process.env.E2E_POOL || 0),
+      }),
+      {
+        mode: 0o600,
+      },
+    );
     writeFileSync(join(dst, 'compute.path'), path);
+    if (Number(process.env.E2E_POOL))
+      cleanup.push(() =>
+        execFileSync(
+          'python',
+          [
+            '-B',
+            '-c',
+            'from evaluator.verify import pin_local_engine; from evaluator.sandbox import SandboxPool; import sys; pin_local_engine(); SandboxPool(sys.argv[1],0).drain()',
+            path + '.pool.sqlite',
+          ],
+          { cwd: base, windowsHide: true },
+        ),
+      );
     for (const f of ['engine.py', 'task.mjs', 'wire.mjs', 'calibrate.py'])
       copyFileSync(join(root, 'apps/orch-compute', f), join(dst, f));
     cpSync(join(base, 'evaluator'), join(dst, 'evaluator'), { recursive: true });
     if (!otter) {
+      writeFileSync(join(dst, 'compute.slots'), JSON.stringify({ slots, binary: process.execPath }));
       const { pairing_code } = await api('/v1/pairing/codes', { label: node, ttl_secs: 60 });
-      const proc = launch('orch-node', [
+      const supervised = process.env.E2E_SUPERVISED === '1';
+      const nodeArgs = [
+        '--evaluator',
+        supervised ? 'supervised' : 'only',
         '--hub',
         hub,
         '--node-id',
@@ -119,12 +147,17 @@ async function test(otter) {
         join(dir, 'state' + i + '.json'),
         '--scratch-dir',
         join(dir, 'scratch' + i),
-        '--pair-code',
-        '-',
-      ]);
-      proc.stdout.resume();
-      processes.set(node, proc);
-      proc.stdin.end(pairing_code + '\n');
+      ];
+      const pair = launch('orch-node', [...nodeArgs, '--pair-code', '-']);
+      pair.stdout.resume();
+      pair.stdin.end(pairing_code + '\n');
+      if (supervised) {
+        const [status] = await once(pair, 'close', { signal: AbortSignal.timeout(30000) });
+        assert.equal(status, 0, 'supervised pairing');
+        const owner = launch('orch-node', nodeArgs);
+        owner.stdout.resume();
+        processes.set(node, owner);
+      } else processes.set(node, pair);
     }
     policies.push({
       node,
@@ -244,6 +277,11 @@ async function test(otter) {
   await c.tick();
   const units = (await admin('/api/workspace', { project, includeUnits: true })).units;
   assert.equal(units.length, policies.length, 'paired units');
+  if (slots > 1)
+    console.log(
+      'initial capacity',
+      units.map((u) => ({ slots: u.slots, pressure: u.inventory.pressure })),
+    );
   if (process.env.E2E_WARMUP === '1') {
     const checks = [];
     await warmup(
@@ -290,7 +328,7 @@ async function test(otter) {
       assert.ok(Date.now() - start < Math.max(120000, points * 15000), 'evaluation timed out');
       const { pending, running } = await c.tick();
       peak = Math.max(peak, running);
-      if (running > 1 && !otter && !overlap)
+      if (running > 1 && !overlap)
         overlap = (await api('/v1/nodes')).some((n) => n.metrics.active_tasks >= 2);
       if (!pending && !running) break;
       await c.idle(300);
@@ -336,9 +374,8 @@ async function test(otter) {
   }
   assert.ok(successful.some((e) => e.hit));
   assert.ok(successful.every((e) => e.samples.length === 1 && e.samples[0].mode === 'run'));
-  if (slots > 1 && !otter && policies.length === 1) assert.ok(peak > 1 && overlap, 'parallel evaluation');
-  if (slots > 1 && !otter && policies.length === 1 && points > 2)
-    assert.ok(batches > 0, 'atomic reservation');
+  if (slots > 1 && policies.length === 1) assert.ok(peak > 1 && overlap, 'parallel evaluation');
+  if (slots > 1 && policies.length === 1 && points > 2) assert.ok(batches > 0, 'atomic reservation');
   if (policies.length === 1 && slots === 1 && points === 2)
     assert.equal(successful.filter((e) => e.hit).length, 3);
   if (policies.length > 1)
@@ -391,6 +428,15 @@ async function test(otter) {
       'PASS real orch-node disconnection, surviving node completed all unique points',
       lost.task_id,
     );
+  }
+  if (!otter && process.env.E2E_SUPERVISED === '1') {
+    for (const owner of processes.values()) {
+      if (owner.killed) continue; // intentional disconnect fixture
+      const closed = once(owner, 'close', { signal: AbortSignal.timeout(15000) });
+      owner.stdin.end();
+      assert.equal((await closed)[0], 0, 'supervised evaluator shutdown');
+    }
+    console.log('PASS supervised pairing, restart, evaluation and owner EOF');
   }
 }
 export async function exercise(otter) {

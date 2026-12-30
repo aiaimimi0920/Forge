@@ -17,6 +17,8 @@ Forge 只负责出题和发布、验证、提交、实验、评测语义、成�
 
 服务端 `POST /api/orch` 使用 `Authorization: Bearer <binding>` 和 `X-Orch-Project: <project UUID>`，不接受来自浏览器的节点管理指令。见 `server/orch.js`、`server/units.js`、`server/evaluation.js`。
 
+有领导租约的控制器可在发布目录时携带与项目一致的 `wake`。Forge 在业务写入成功后异步发送空通知，仅可唤醒对应的 Orch 应用控制器；不传源码、成绩、项目绑定或 Hub 令牌。轮换或撤销绑定同时清除通知凭据；通知失败不回滚业务，控制器仍定期续租、核对游标。预览实例不向生产发通知。
+
 | 操作 | 边界 |
 |---|---|
 | `probe` | 校验绑定，不接管调度权，不发布单元 |

@@ -47,6 +47,10 @@ const message = z.discriminatedUnion('op', [
   z.strictObject({ op: z.literal('probe') }),
   z.strictObject({
     op: z.literal('sync'),
+    wake: z
+      .string()
+      .regex(/^orch_wake_[a-f0-9]{64}\.[a-f0-9-]{36}\.[\w-]{43}$/)
+      .optional(),
     nodes: z.array(unit).max(128).optional(),
     cursor: hash.optional(),
   }),
@@ -118,7 +122,7 @@ export async function manageBinding(req, db, actor, data) {
     // Invalidate stale inventory in the same transaction as rotation/revocation.
     await db.save(
       binding,
-      ...(view ? [{ ...view, seen: 0, nodes: [], leader: undefined, leaderUntil: 0 }] : []),
+      ...(view ? [{ ...view, seen: 0, nodes: [], leader: undefined, wake: undefined, leaderUntil: 0 }] : []),
     );
   }
   return { project, rev: binding.rev, enabled: !!binding.sha256 };
@@ -163,7 +167,8 @@ export async function exchange(req, db, payload) {
 
 const active =
   "kind IN ('job','verification','experiment') AND json_extract(data,'$.state') IN ('queued','running')";
-async function sync(db, scope, { nodes, leader, cursor }, now) {
+async function sync(db, scope, { nodes, leader, cursor, wake }, now) {
+  if (wake) ensure(leader && nodes && wake.split('.')[1] === scope, '唤醒授权不匹配', 422);
   const [old] = await db.list('orch', scope);
   if (old?.leader !== leader)
     ensure(nodes && (!old?.leader || old.leaderUntil <= now), '已有活动控制器', 409);
@@ -188,6 +193,7 @@ async function sync(db, scope, { nodes, leader, cursor }, now) {
     await db.save({
       ...(old ?? db.create('orch', scope, {}, 'orch:' + scope)),
       seen: now,
+      wake,
       nodes,
       leader,
       leaderUntil: leader ? now + 20000 : undefined,

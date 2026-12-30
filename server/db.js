@@ -13,7 +13,17 @@ export async function digest(text) {
   const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
   return [...new Uint8Array(bytes)].map((x) => x.toString(16).padStart(2, '0')).join('');
 }
-export function store(env) {
+export async function notifyController(view, request = fetch) {
+  if (!view?.wake || view.leaderUntil <= Date.now()) return;
+  const res = await request('https://orch.yamiyu.com/auth/application/notify', {
+    method: 'POST',
+    redirect: 'error',
+    signal: AbortSignal.timeout(4000),
+    headers: { Authorization: 'Bearer ' + view.wake },
+  });
+  if (!res.ok) throw Error('controller notification rejected');
+}
+export function store(env, ctx) {
   let actor, operation, binding;
   const fenceBinding = (project, rev, leader) => {
     binding = { project, rev, leader };
@@ -189,6 +199,15 @@ export function store(env) {
       if (/CHECK constraint failed|UNIQUE constraint failed/.test(e.message))
         throw new Fault(409, '状态已更新，请重新读取');
       throw e;
+    }
+    if (ctx?.waitUntil && !env.FORGE_PREVIEW && !binding) {
+      const changes = rows.filter((r) => ['job', 'verification', 'experiment'].includes(r.kind));
+      for (const scope of new Set(changes.map((r) => r.scope)))
+        ctx.waitUntil(
+          list('orch', scope)
+            .then(([view]) => notifyController(view))
+            .catch(() => console.warn('controller notification unavailable')),
+        );
     }
     for (const row of rows) row.rev++;
     return rows[0];

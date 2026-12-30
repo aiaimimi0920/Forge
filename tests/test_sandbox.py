@@ -3,11 +3,39 @@
 import json
 import queue
 import subprocess
+import tempfile
 import threading
 import unittest
 from unittest.mock import MagicMock, patch
 
 from evaluator import judge, sandbox
+
+
+class PoolTickets(unittest.TestCase):
+    def test_single_use_and_drain_only_created_matching_containers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pool = sandbox.SandboxPool(directory + '/pool.sqlite', 1)
+            pool.env['DOCKER_HOST'] = 'unix:///test'
+            args = ['--network=none', 'image']
+            self.assertIsNone(pool.claim(args))
+            spec, _ = pool.next_spec
+            cid = 'e' * 64
+            created = f'created /forge-warm-{"a" * 32} {spec}'.encode()
+            output = [cid.encode(), created, cid.encode(), b'running', cid.encode(), created, b'']
+            pool._invoke = MagicMock(side_effect=lambda cmd: subprocess.CompletedProcess(cmd, 0, output.pop(0)))
+            pool._replenish(spec, args)
+            pool._replenish(spec, args)
+            self.assertEqual(pool._invoke.call_count, 1)
+            self.assertIsNone(pool.claim(['another image']))
+            self.assertEqual(pool.claim(args), cid)
+            self.assertIsNone(pool.claim(args))
+            pool._replenish(spec, args)
+            pool.drain()
+            self.assertEqual(pool._invoke.call_args.args[0][0], 'inspect')
+            pool._replenish(spec, args)
+            pool.drain()
+            pool._invoke.assert_called_with(['rm', cid])
+            self.assertFalse(output)
 
 
 class SandboxDeadlines(unittest.TestCase):

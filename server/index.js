@@ -30,7 +30,7 @@ async function payload(req) {
     throw new Fault(400, 'JSON 无效');
   }
 }
-async function route(req, env) {
+async function route(req, env, ctx) {
   const url = new URL(req.url),
     path = url.pathname;
   // An obsolete provider alias must not accept credentials or serve the workspace.
@@ -73,7 +73,7 @@ async function route(req, env) {
   const origin = req.headers.get('Origin');
   ensure(!origin || origin === url.origin);
   if (req.method === 'GET' && path.startsWith('/auth/failed/')) return loginFailurePage(path);
-  const db = store(env);
+  const db = store(env, ctx);
   if (path === '/auth/session') {
     await throttle(db, req, path);
     return new Response(null, { status: 404 });
@@ -118,10 +118,10 @@ async function route(req, env) {
   return Response.json(await arenaApi(db, u, op, data));
 }
 export default {
-  async fetch(req, env) {
+  async fetch(req, env, ctx) {
     let res;
     try {
-      res = await route(req, env);
+      res = await route(req, env, ctx);
     } catch (e) {
       if (e instanceof ZodError)
         res = Response.json(
