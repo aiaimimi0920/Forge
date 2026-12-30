@@ -10,7 +10,7 @@ Forge 只负责出题和发布、验证、提交、实验、评测语义、成�
 
 1. 用 Forge 的正常身份流程建立项目，取得项目 UUID。每个项目单独生成 32 字节随机值，编码为 64 个小写十六进制字符，即 `binding`。仅 Orch 控制器保留此原文。对 **这 64 个字符的 UTF-8 字节** 求 SHA-256，结果编码为小写十六进制，不能先解码为 32 字节再求摘要。
 2. 在受信管理进程内以站点 `FORGE_ADMIN_KEY` 作 Bearer，禁用重定向，不带 Origin 或 Cookie，向 `POST /api/orch-binding` 发送 `{"project":"<UUID>"}`，读取 `{project,rev,enabled}`。初始版本为 0，默认禁用。携带同一 `project`、刚读取的 `rev` 和 `sha256` 摘要写入或轮换，`sha256: null` 撤权。冲突时先复查，不能盲重试。轮换与撤权同时使旧目录失效；另在 Hub 核查并取消在途任务。密钥与摘要不进入前端、命令行、日志或版本库。普通用户及旧机器凭证不能调用服务接口。
-3. 在相邻 Orchestrator 仓库按 `docs/FORGE_COMPUTE.md` 配置节点、部署评测器及启动控制器。节点密钥和 Hub 令牌都不交给 Forge。未授权、目录过期或节点不可用时，排查目录与授权，不启动第二套调度器。控制器默认等待人工审批；自动验收仅在测试专用工作区明确开启审批策略。
+3. 按相邻 Orchestrator 仓库 `docs/FORGE_COMPUTE.md` 配置可信节点并使用 `Install-Controller.ps1`。在 Orch 设置核对应用项目、节点和并发后单独授权，常驻进程使用 `/auth/application`，不使用一小时 CLI 令牌。节点密钥和 Hub 令牌都不交给 Forge。授权只允许本地评测，不授予云管理权限；默认等待人工审批，只有明确开启专用评测自动审批的环境才可安装无人值守任务。
 4. 打开项目检查单元名称、在线状态、语言、镜像配置、内存和标定；提交一个已知答案，再核对每点状态、对应 Hub 任务、最终成绩和榜单。更改运行参数再次提交时，应重新执行，不应复用答案。
 
 ## API 与故障处理
@@ -19,8 +19,10 @@ Forge 只负责出题和发布、验证、提交、实验、评测语义、成�
 
 | 操作 | 边界 |
 |---|---|
-| `sync` | 发布获准目录，返回本项目可处理的业务记录及各记录允许的单元 ID。目录刷新约 10 秒，30 秒过期，不推进真实心跳 |
-| `begin` | 校验版本、单元、能力和测试点，原子记录尝试和回执关联，再返回评测输入 |
+| `probe` | 校验绑定，不接管调度权，不发布单元 |
+| `sync` | 发布目录并竞争 20 秒控制权；按修订游标跳过未变化的任务。目录约 10 秒刷新，30 秒过期，不推进真实心跳 |
+| `begin` | 校验任务及目录版本、空槽和测试点，单个标准作业可同机一次原子领取最多 4 点。基准独占，分段、验证和重试逐点处理 |
+| `attach` | 审批前持久化 Hub 任务 ID 和加密传输 ID，接管时按原 ID 续接，不新建执行任务 |
 | `renew` / `progress` | 只更新当前有效关联的租期或检查点，不接受过期执行器覆盖新进度 |
 | `complete` / `cancel` | 校验关联，记录结果或撤销；评测错误与基础设施故障分开，只有有效结果进入成绩聚合 |
 
@@ -38,6 +40,11 @@ npm run e2e
 $env:E2E_UNITS='2'; $env:E2E_EXTRA='1'
 node tests/orch-e2e.js
 $env:E2E_EXTRA=$env:E2E_UNITS=$null
+$env:E2E_POINTS='100'; $env:E2E_SLOTS='2'; node tests/orch-e2e.js
+$env:E2E_POINTS=$env:E2E_SLOTS=$null
+$env:E2E_UNITS='2'; $env:E2E_RESTART='1'; $env:E2E_DISCONNECT='1'; $env:E2E_WARMUP='1'
+node tests/orch-e2e.js
+$env:E2E_UNITS=$env:E2E_RESTART=$env:E2E_DISCONNECT=$env:E2E_WARMUP=$null
 ```
 
 `tests/orch-e2e.js` 运行真正的 Forge Worker 处理函数（本机 SQLite 模拟 D1、内存对象存储）、原生 Hub/节点和真实 Docker。两次提交各 2 个点，从出题到榜单；`tests/orch-extra.js` 另验指定节点的 C++ 大输入分块、二进制复用、交互题、检查点保存后丢失回执由另一节点从第 2 段续算，以及撤销待审批任务。业务单测中 `tests/orch-fixture.js` 使用合成目录，不能代替原生联调。通过 Loom 派发至 Otter 的额外命令和任务 ID 见 Orchestrator 的 `docs/FORGE_COMPUTE.md`。
@@ -67,4 +74,4 @@ node tests/orch-e2e.js
 
 两组对照中首次排队缩短，但一组总耗时增加约 70%，另一组接近持平。样本少，不能据此宣称吞吐提升；双节点各自冷启动一次。后续复测应分看 `submitMs`、`eventMs`、`blocks`、`samples` 与端到端耗时。标定工具在本机得到 `sum_squares_v2` 中位数 1067.29 ms，MAD 86.43 ms，不能作为其他机器的标定值。
 
-双节点和原生 Otter 均在同一物理主机隔离运行，并非 PC2 或生产环境。另通过本地 D1/R2 恢复、浏览器流程、隔离评测和 Worker 打包预检。未部署线上服务、未做真实云计费或物理跨机性能验收。
+上表仅是早期同机对照。后续 0.0.25 候选版另验：原生 Hub 单机双槽 100 点，实测 Hub 并发 2，分批领取、逐页回读、独立任务 ID 和榜单均通过；强停控制器后复用原任务，强停节点后存活节点补齐测试点。PC1 与 PC2 通过真实 Loom LAN / Otter 隔离身份完成 16 点，含三语言预检及 C++ 跨机缓存测试。上述均不接触线上成绩。面板的单点预估以本项目近期整机耗时均值乘以管理员配置的每小时微单位费率，不代表账单；未设定费率或没有样本不估价。

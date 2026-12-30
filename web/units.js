@@ -53,15 +53,19 @@ export function nodeTable(w) {
       ['Orch 计算单元', '状态', '任务 / 快照', '通过 / 已评用例', '语言 / 内存上限', '位置', '单元 ID'],
       nodes.map((n) => {
         return [
-          esc(n.name),
+          esc(n.name) + (n.controllerOnline === false ? '<br><small>控制器待接管</small>' : ''),
           (status[n.status] || '未知') +
             (n.busy && n.paused ? ' · 停领中' : '') +
             (n.inventory?.recovering && n.status === 'idle'
               ? '<br><small>通信恢复中 · 短用例优先</small>'
               : ''),
           activity(n, jobs) + pressureInfo(n) + startupInfo(n),
-          history(n.recent),
-          esc(n.languages.join(' / ')) + '<br><small>' + esc(n.memoryMB) + ' MB</small>',
+          history(n.recent) +
+            (n.estimateMicros == null ? '' : `<br><small>单点预估 ${esc(n.estimateMicros)} 微单位</small>`),
+          esc(n.languages.join(' / ')) +
+            '<br><small>' +
+            esc(n.memoryMB) +
+            ` MB · 槽位 ${esc(n.lease?.count ?? 0)}/${esc(n.slots ?? 1)}</small>`,
           n.location === 'local' ? '本地' : '云端',
           esc(n.id),
         ];

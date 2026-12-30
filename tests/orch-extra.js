@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { controller } from '../../Orchestrator/apps/orch-compute/controller.js';
 
-export async function exerciseExtra({ policies, api, admin, user, project, post, base, units }) {
+export async function exerciseExtra({ policies, api, admin, user, project, post, base, units, leader }) {
   const events = [],
     started = [],
     submitted = [];
@@ -23,7 +23,7 @@ export async function exerciseExtra({ policies, api, admin, user, project, post,
     if (body?.action === 'submit') submitted.push(r.task.task_id);
     return r;
   };
-  const c = controller({ policies }, hub, exchange, (e) => events.push(e));
+  const c = controller({ policies, leader }, hub, exchange, (e) => events.push(e));
   async function submit(problem, solution) {
     const draft = await admin('/api/draft', { project, problem });
     const version = await admin('/api/publish', { id: draft.id, rev: draft.rev });
@@ -111,7 +111,7 @@ print(json.dumps({'checkpoint':q['input']} if q['step']==0 else {'output':str(in
   );
   const cancel = await submit({ ...standard, code: 'Cancel' }, segmented);
   const manual = controller(
-    { policies: policies.map((p) => ({ ...p, approveEvaluator: false })) },
+    { leader, policies: policies.map((p) => ({ ...p, approveEvaluator: false })) },
     hub,
     exchange,
   );

@@ -15,8 +15,8 @@ export async function digest(text) {
 }
 export function store(env) {
   let actor, operation, binding;
-  const fenceBinding = (project, rev) => {
-    binding = { project, rev };
+  const fenceBinding = (project, rev, leader) => {
+    binding = { project, rev, leader };
   };
   const audit = (u, op) => {
     actor = u.id;
@@ -141,6 +141,16 @@ export function store(env) {
         sql('DELETE FROM guard'),
       );
     if (reserve) guarded(reserve);
+    if (binding?.leader)
+      guarded(
+        sql(
+          `UPDATE records SET rev=rev WHERE kind='orch' AND scope=?
+        AND json_extract(data,'$.leader')=? AND json_extract(data,'$.leaderUntil')>?`,
+          binding.project,
+          binding.leader,
+          Date.now(),
+        ),
+      );
     for (const row of rows) {
       const data = encode(row);
       ensure(new TextEncoder().encode(data).length < 1500000, '记录过大', 413);

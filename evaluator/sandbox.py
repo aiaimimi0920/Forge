@@ -12,6 +12,7 @@ DEFAULT = "rust:1.98.0-bookworm"
 cancelled = ContextVar("cancelled", default=None)
 timings = ContextVar("timings", default=None)
 STARTUP_SECONDS = 8
+startup_budget = ContextVar('startup_budget', default=STARTUP_SECONDS)
 STALLED_EXIT_SECONDS = 0.25
 # Optional operator-selected transport. Never derive this from a job or its image.
 docker_command = ContextVar("docker_command", default=lambda argv: argv)
@@ -66,7 +67,7 @@ class Sandbox:
         self.started = time.monotonic()
         self.ready = None
         self.startup_expired = False
-        self.deadline = self.started + STARTUP_SECONDS
+        self.deadline = self.started + startup_budget.get()
         self.lines = queue.Queue(maxsize=4)
         self.docker_env = docker_env()
         self.command = docker_command.get()
@@ -118,8 +119,9 @@ class Sandbox:
             if self._read() != b"ready\n":
                 raise Failure("infra", "invalid sandbox handshake")
             self.ready = time.monotonic()
-            # Keep the original absolute wall limit, including startup and I/O.
-            self.deadline += seconds
+            # A cold daemon may need longer to start. Never credit that extra
+            # time to the submitted program or change the normal I/O allowance.
+            self.deadline = max(self.started + STARTUP_SECONDS, self.ready) + seconds
             self.send(request)
         except BaseException:
             self.close()

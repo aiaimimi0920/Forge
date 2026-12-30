@@ -26,6 +26,8 @@ const unit = z.strictObject({
   languages: z.array(lang).nonempty().max(3),
   types: z.array(z.enum(kinds)).nonempty().max(8),
   memoryMB: pos.max(4096),
+  slots: pos.max(16).optional(),
+  hourlyMicros: z.int().min(0).max(1e10).optional(),
   calibrations: z.record(ident, calibration).optional(),
   inventory: z.strictObject({
     environment: hash,
@@ -42,13 +44,28 @@ const unit = z.strictObject({
 const point = z.strictObject({ job: key, index: z.int().min(0).max(4095), token: key });
 const counter = z.number().nonnegative().max(1e12);
 const message = z.discriminatedUnion('op', [
-  z.strictObject({ op: z.literal('sync'), nodes: z.array(unit).max(128).optional() }),
+  z.strictObject({ op: z.literal('probe') }),
+  z.strictObject({
+    op: z.literal('sync'),
+    nodes: z.array(unit).max(128).optional(),
+    cursor: hash.optional(),
+  }),
+  point.extend({
+    op: z.literal('attach'),
+    task: z.string().regex(/^task_[a-z0-9_-]{1,100}$/),
+    dispatch: z.string().regex(/^[a-f0-9]{32}$/),
+  }),
   point.extend({
     op: z.literal('begin'),
     rev: pos,
     node: key,
     carry: key.optional(),
     firstInfra: key.optional(),
+    extra: z
+      .array(point.omit({ job: true }))
+      .min(1)
+      .max(3)
+      .optional(),
   }),
   point.extend({ op: z.literal('renew') }),
   point.extend({ op: z.literal('cancel') }),
@@ -99,7 +116,10 @@ export async function manageBinding(req, db, actor, data) {
     const [view] = await db.list('orch', project);
     binding.sha256 = sha256;
     // Invalidate stale inventory in the same transaction as rotation/revocation.
-    await db.save(binding, ...(view ? [{ ...view, seen: 0, nodes: [] }] : []));
+    await db.save(
+      binding,
+      ...(view ? [{ ...view, seen: 0, nodes: [], leader: undefined, leaderUntil: 0 }] : []),
+    );
   }
   return { project, rev: binding.rev, enabled: !!binding.sha256 };
 }
@@ -125,12 +145,15 @@ export async function exchange(req, db, payload) {
     'Orch 未授权',
     403,
   );
-  db.fenceBinding(project, row.rev);
-  const input = message.parse(await payload(req));
+  const { leader, ...body } = z.looseObject({ leader: key.optional() }).parse(await payload(req));
+  const input = message.parse(body);
+  if (input.op === 'probe') return { project, enabled: true };
+  if (!leader) ensure(!(await db.list('orch', project))[0]?.leader, '需要控制器身份', 409);
+  db.fenceBinding(project, row.rev, input.op === 'sync' ? undefined : leader);
   if (['begin', 'complete'].includes(input.op)) db.audit({ id: 'orch' }, 'orch.' + input.op);
   for (let i = 0; ; i++) {
     try {
-      return await apply(db, project, input);
+      return await apply(db, project, { ...input, leader });
     } catch (e) {
       if (i >= 3 || input.op === 'begin' || e.status !== 409 || e.message !== '状态已更新，请重新读取')
         throw e;
@@ -140,7 +163,11 @@ export async function exchange(req, db, payload) {
 
 const active =
   "kind IN ('job','verification','experiment') AND json_extract(data,'$.state') IN ('queued','running')";
-async function sync(db, scope, nodes, now) {
+async function sync(db, scope, { nodes, leader, cursor }, now) {
+  const [old] = await db.list('orch', scope);
+  if (old?.leader !== leader)
+    ensure(nodes && (!old?.leader || old.leaderUntil <= now), '已有活动控制器', 409);
+  if (leader && !nodes) ensure(old?.leaderUntil > now, '控制器租期已结束', 409);
   if (nodes) {
     ensure(new Set(nodes.map((n) => n.id)).size === nodes.length, '重复单元', 422);
     ensure(
@@ -158,10 +185,29 @@ async function sync(db, scope, nodes, now) {
       422,
     );
     await db.get('project', scope);
-    const [old] = await db.list('orch', scope);
-    await db.save({ ...(old ?? db.create('orch', scope, {}, 'orch:' + scope)), seen: now, nodes });
+    await db.save({
+      ...(old ?? db.create('orch', scope, {}, 'orch:' + scope)),
+      seen: now,
+      nodes,
+      leader,
+      leaderUntil: leader ? now + 20000 : undefined,
+    });
   }
   const roster = await fleet(db, scope, now);
+  let next;
+  if (leader) {
+    const revisions = await db
+      .sql(
+        `SELECT id,rev,json_extract(data,'$.deadline') AS deadline FROM records WHERE scope=? AND ${active} ORDER BY created,id`,
+        scope,
+      )
+      .all();
+    next = await digest(
+      JSON.stringify([revisions.results, roster.map((n) => [n.id, n.environment, n.status, n.rev])]),
+    );
+    if (cursor === next && !revisions.results.some((r) => r.deadline != null && r.deadline <= now))
+      return { unchanged: true, now };
+  }
   const rows = await db
     .sql(`SELECT * FROM records WHERE scope=? AND ${active} ORDER BY created,id`, scope)
     .all();
@@ -247,12 +293,12 @@ async function sync(db, scope, nodes, now) {
         .map(([i]) => Number(i));
     }
   }
-  return { jobs, now };
+  return { jobs, now, cursor: next };
 }
 
 export async function apply(db, scope, a) {
   const now = Date.now();
-  if (a.op === 'sync') return sync(db, scope, a.nodes, now);
+  if (a.op === 'sync') return sync(db, scope, a, now);
   const row = await db
     .sql(`SELECT * FROM records WHERE scope=? AND id=? AND ${active}`, scope, a.job)
     .first();
@@ -277,11 +323,33 @@ export async function apply(db, scope, a) {
     }
     const n = (await fleet(db, scope)).find((n) => n.id === a.node);
     ensure(
-      n?.status === 'idle' && compatible(j, n) && matchingProfile(j.requirements, n.inventory),
+      n?.status === 'idle' &&
+        (!n.lease || ![j.requirements.policy, j.requirements.type].includes('benchmark')) &&
+        compatible(j, n) &&
+        matchingProfile(j.requirements, n.inventory),
       '单元不可用',
       409,
     );
-    const data = await material(db, j, i),
+    const extra = a.extra ?? [];
+    if (extra.length) {
+      ensure(
+        a.leader &&
+          !a.carry &&
+          j.kind === 'job' &&
+          j.requirements.type === 'standard' &&
+          j.requirements.policy !== 'benchmark' &&
+          (j.requirements.steps ?? 1) === 1 &&
+          extra.length + 1 + (n.lease?.count ?? 0) <= (n.slots ?? 1) &&
+          new Set([i, ...extra.map((x) => x.index)]).size === extra.length + 1 &&
+          new Set([a.token, ...extra.map((x) => x.token)]).size === extra.length + 1 &&
+          extra.every(
+            (x) => x.index < j.total && !j.parts[x.index] && !j.attempts[x.index] && !j.leases[x.index],
+          ),
+        '批量领取冲突',
+        409,
+      );
+    }
+    const [data, ...others] = await Promise.all([a, ...extra].map((x) => material(db, j, x.index))),
       started = Date.now(),
       leaseSeconds = n.location === 'local' ? 45 : 90;
     const until = Math.min(j.deadline ?? Infinity, started + leaseSeconds * 1000);
@@ -301,6 +369,10 @@ export async function apply(db, scope, a) {
     j.lastClaimedAt = started;
     if (j.watch) j.watch.since ??= started;
     j.attempts[i] = (j.attempts[i] || 0) + 1;
+    for (const x of extra) {
+      j.leases[x.index] = { ...j.leases[i], token: x.token, firstInfra: undefined };
+      j.attempts[x.index] = 1;
+    }
     j.state = 'running';
     const carry = [];
     if (a.carry) {
@@ -313,10 +385,33 @@ export async function apply(db, scope, a) {
       next.queueTurn = started;
       carry.push(next);
     }
-    await db.save(j, ...carry);
-    return { ...data, leaseSeconds, until };
+    // Serialize concurrent claims across different jobs against the capacity we inspected.
+    const [view] = await db.list('orch', scope);
+    ensure(view?.rev === n.rev, '单元已更新', 409);
+    await db.save(j, ...carry, view);
+    return {
+      ...data,
+      leaseSeconds,
+      until,
+      claim: {
+        rev: j.rev,
+        lease: j.leases[i],
+        carryRev: carry[0]?.rev,
+        batch: others.map((item, x) => ({
+          test: item.test,
+          index: extra[x].index,
+          lease: j.leases[extra[x].index],
+        })),
+      },
+    };
   }
   ensure(lease?.token === a.token && lease.until > now, '派发已失效', 409);
+  if (a.op === 'attach') {
+    ensure(!lease.task || (lease.task === a.task && lease.dispatch === a.dispatch), '回执已绑定', 409);
+    Object.assign(lease, { task: a.task, dispatch: a.dispatch });
+    await db.save(j);
+    return { attached: true };
+  }
   if (a.op === 'cancel') {
     j.state = 'cancelled';
     j.leases = {};
@@ -341,11 +436,13 @@ export async function apply(db, scope, a) {
     );
     j.checks ??= {};
     j.checks[i] = { step, ms, cpu, memory, hash: await db.put({ step, state, ms, cpu, memory }) };
+    lease.step = step;
     if (j.watch) j.watch.since = now;
     ensure(lease.until > Date.now(), '派发已失效', 409);
     await db.save(j);
     return { step };
   }
   ensure(a.op === 'complete' && (a.task || a.report.status === 'infra'), '缺少 Orch 回执', 422);
+  ensure(!lease.task || lease.task === a.task || (!a.task && a.report.status === 'infra'), '回执不匹配', 409);
   return record(db, j, a, lease);
 }

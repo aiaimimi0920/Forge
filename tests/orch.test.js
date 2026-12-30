@@ -44,6 +44,65 @@ async function fixture(t) {
   };
   return { send, admin, node, post, project, db, env };
 }
+test('controller fencing, conditional sync and durable recovery of attached submissions', async (t) => {
+  const { admin, post, project, node } = await fixture(t);
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const first = crypto.randomUUID(),
+    second = crypto.randomUUID();
+  const sync = (leader) =>
+    post({ op: 'sync', nodes: [{ ...node, slots: 2, hourlyMicros: 3600000, heartbeat: now }], leader });
+  const { cursor } = await (await sync(first)).json();
+  assert.deepEqual(await (await post({ op: 'sync', cursor, leader: first })).json(), {
+    unchanged: true,
+    now,
+  });
+  assert.equal((await sync(second)).status, 409);
+  const draft = await admin('draft', {
+    project,
+    problem: {
+      title: 'Test',
+      statement: 'Test',
+      type: 'standard',
+      code: 'Test',
+      cases: [1, 2, 3].map((i) => ({ tier: 'official', input: String(i), expected: '4' })),
+    },
+  });
+  const version = await admin('publish', { id: draft.id, rev: draft.rev });
+  const arena = await admin('arena', { version: version.id, title: 'Test' });
+  const { id: job } = await admin('submit', {
+    arena: arena.id,
+    language: 'python',
+    files: { 'main.py': 'print(4)' },
+  });
+  const snapshot = await (await post({ op: 'sync', cursor, leader: first })).json();
+  const point = { job, index: 0, token: crypto.randomUUID() },
+    begin = { ...point, op: 'begin', node: node.id, leader: first };
+  for (const extra of [
+    [{ index: 0, token: crypto.randomUUID() }],
+    [{ index: 1, token: point.token }],
+    [1, 2].map((index) => ({ index, token: crypto.randomUUID() })),
+  ])
+    assert.equal((await post({ ...begin, rev: snapshot.jobs[0].rev, extra })).status, 409);
+  const a = await (await post({ ...begin, rev: snapshot.jobs[0].rev })).json();
+  const b = await (await post({ ...begin, rev: a.claim.rev, index: 1, token: crypto.randomUUID() })).json();
+  assert.equal(
+    (await post({ ...begin, rev: b.claim.rev, index: 2, token: crypto.randomUUID() })).status,
+    409,
+  );
+  const [unit] = (await admin('workspace', { project, includeUnits: true })).units;
+  assert.equal(unit.lease.count, 2);
+  assert.equal(unit.controllerOnline, true);
+  assert.equal(unit.slots, 2);
+  const attach = { ...point, op: 'attach', task: 'task_saved', dispatch: 'a'.repeat(32), leader: first };
+  assert.equal((await post(attach)).status, 200);
+  assert.equal((await post({ ...attach, task: 'task_other' })).status, 409);
+  now += 21000;
+  const recovered = await (await sync(second)).json();
+  assert.equal(recovered.jobs[0].leases[0].task, attach.task);
+  assert.equal((await post({ ...point, op: 'renew', leader: first })).status, 409);
+  assert.equal((await post({ ...point, op: 'renew', leader: second })).status, 200);
+});
 test('project binding is not a user or admin credential, no browser or legacy execution APIs', async (t) => {
   const { send, admin, post, project, node, env } = await fixture(t);
   const sync = { op: 'sync', nodes: [node] };
