@@ -34,7 +34,7 @@ export function verifyCommand(args) {
 function docker(problem, source) {
   try {
     return JSON.parse(
-      execFileSync('python', ['-B', '-X', 'utf8', '-m', 'runner.verify'], {
+      execFileSync('python', ['-B', '-X', 'utf8', '-m', 'evaluator.verify'], {
         cwd: resolve(import.meta.dirname, '..'),
         stdio: ['pipe', 'pipe', 'pipe'],
         input: JSON.stringify({ problem, source }),

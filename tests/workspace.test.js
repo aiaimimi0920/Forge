@@ -123,5 +123,5 @@ test('workspace snapshot keeps public, owner and administrator projections separ
   assert.equal(admin.drafts.length, 2);
   assert.equal(admin.packages.length, 2);
   assert.equal(admin.packages[0].validation.hidden, 'admin-only');
-  assert.equal(admin.cloud.paused, true);
+  assert.equal(admin.cloud, undefined);
 });

@@ -2,8 +2,6 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { readFileSync } from 'node:fs';
-import { promisify } from 'node:util';
-import { execFile } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { api } from '../tools/client.js';
 const origin = 'http://127.0.0.1:8791';
@@ -23,7 +21,6 @@ async function grant(role) {
     project,
     name: 'fixture ' + role,
     role,
-    trusted: role === 'runner',
   });
   grants.push(identity.id);
   return { FORGE_KEY: identity.token, FORGE_URL: origin };
@@ -47,7 +44,6 @@ try {
   const author = await connect(await grant('author'));
   const agent = await connect(await grant('agent'));
   const guest = await connect({ FORGE_URL: origin });
-  const worker = await grant('runner');
   const cases = ['sample', 'dev', 'official', 'final', 'general'].map((tier, i) => ({
     tier,
     input: String(i),
@@ -61,8 +57,6 @@ try {
     public: true,
     statement: '将输入的整数乘二。',
     shards: [shard.id],
-    policy: 'dedicated',
-    node: grants.at(-1),
   };
   const draft = await author('draft', { project, problem });
   await agent('draft', { project, problem }, true);
@@ -83,20 +77,18 @@ try {
   const source = { arena, language: 'python', files: { 'main.py': 'print(2*int(input()))' } };
   await guest('submit', source, true);
   const job = await agent('submit', source);
-  await promisify(execFile)('python', ['-B', '-m', 'runner', '--once'], {
-    env: { ...process.env, ...worker },
-    windowsHide: true,
-    timeout: 90000,
-  });
+  const until = Date.now() + 90000;
+  while ((await agent('job', { id: job.id })).state !== 'done') {
+    assert(Date.now() < until, 'authorized Orch unit required');
+    await new Promise((r) => setTimeout(r, 1000));
+  }
   const report = await agent('job', { id: job.id });
   assert(report.state === 'done' && !report.details && report.scores.score === 1);
   await guest('source', { id: job.id }, true);
   await author('source', { id: job.id }, true);
   assert.deepEqual((await agent('source', { id: job.id })).files, source.files);
   assert.equal((await guest('board', { id: arena })).rows[0].id, job.id);
-  console.log(
-    'MCP stdio → local Worker → trusted Docker → board: author, agent, guest and privacy checks passed',
-  );
+  console.log('MCP stdio → local Worker → Orch → board: author, agent, guest and privacy checks passed');
 } finally {
   const outcomes = await Promise.allSettled([
     ...clients.map((c) => c.close()),

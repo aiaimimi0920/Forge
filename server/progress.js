@@ -1,5 +1,5 @@
-import { compatible, matchingProfile } from './scheduler.js';
-import { fleet } from './fleet.js';
+import { compatible, matchingProfile } from './evaluation.js';
+import { fleet } from './units.js';
 
 // Only a new claim counts as a retry. An expired lease or an infra marker
 // can still end in cancellation or exhaustion without a new attempt.
@@ -43,7 +43,7 @@ export async function waitReason(db, job, now = Date.now()) {
     (n) => n.trusted && (!['local', 'cloud'].includes(policy) || n.location === policy),
   );
   if (!candidates.length) return 'unavailable';
-  const capable = candidates.filter((n) => compatible(job, { ...n, paused: false }));
+  const capable = candidates.filter((n) => compatible(job, { ...n, paused: false, status: 'idle' }));
   if (!capable.length) return 'mismatch';
   const enabled = capable.filter((n) => !n.paused);
   if (!enabled.length) return 'paused';

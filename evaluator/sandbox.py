@@ -18,7 +18,7 @@ docker_command = ContextVar("docker_command", default=lambda argv: argv)
 
 
 def docker_env():
-    """Also sent standalone to the Linux peer, before importing the runner."""
+    """Pass only local Docker settings; never forward control-plane credentials."""
     import os
     import re
 

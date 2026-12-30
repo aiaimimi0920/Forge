@@ -7,7 +7,7 @@
 ```powershell
 node tools/forge.js pack examples/project private/problem.json
 node tools/forge.js solution examples/project private/solution.json
-python -B -m runner.local private/problem.json private/solution.json
+python -B -m evaluator.local private/problem.json private/solution.json
 ```
 
 先创建 `private` 目录，且输出路径必须尚不存在。示例 `solution.json` 的 arena 是占位 UUID，提交前替换成真实场次 ID。使用 CLI 的 `draft` 时把打好的题目放入 `{"project":"项目UUID","problem":{...}}`；Web 导入直接使用内层题目。写草稿时省略语言会采用项目默认语言；演示生成器除 F001 外应导入 Python 项目。
@@ -49,7 +49,7 @@ node tools/forge.js verify private/F002/problem.json private/F002/improved.json 
 - 顶层 `queueMs` 也只对提交者和管理员的轮询可见。尚在排队时为创建至本次查询的毫秒数；首次派发时随租约写入，后续用例、重试和交接均不重置。已开始但没有记录的旧提交、领取前取消的提交省略该字段；`0` 表示同毫秒领取。
 - `retries` 是累计再次领取次数，终态仅保留此计数。活动任务的 `inFlight` 是有效租约数，`retrying` 是其中正在重评的点数；`renewalDue` 表示有租约临近到期。`overdue` 表示超时未回报，`infraPending` 表示环境异常后待重派，均不直接增加已处理数。除 `retries` 和 `inFlight` 外，零值和假值省略。
 - 仅在活动任务没有有效租约时查询可调度节点，`waiting` 为 `unavailable`、`mismatch`、`paused`、`offline`、`environment`、`busy` 或 `ready`。这是当前调度范围内的快照，不承诺排队顺序、重试成功或更换物理机器。
-- `execution` 仅向提交者和管理员汇总已计入的回报。`nodes` 为不同节点身份数，并非物理机数；`mixedEnvironments` 表示存在多个不同的自报环境。没有回报或无法确认来源时省略。新通过的提交同时在工作区摘要提供这两项；旧记录可在报告轮询时按实际回报计算。普通成员的开发测试明细保留诊断和测量，不含 `runner`、`environment`。
+- `execution` 仅向提交者和管理员汇总已计入的回报。`nodes` 为不同节点身份数，并非物理机数；`mixedEnvironments` 表示存在多个不同的自报环境。没有回报或无法确认来源时省略。新通过的提交同时在工作区摘要提供这两项；旧记录可在报告轮询时按实际回报计算。普通成员的开发测试明细保留诊断和测量，不含 `unitId`、`environment` 或 `orchTask`。
 - `dispatch` 仅在管理员轮询有执行记录的评测时返回。`nodes` 按节点列出 `id`、当前可查的 `name`、`completed`、`passed`、`active`、`overdue`、`infraPending`。`handoffs` 按 `from`、`to`、`reason` 合并计数 `count`；`expired` 表示原租约超时，`infra` 表示原节点回报环境故障。只在新租约成功落库时记录，原节点重试时两端相同。无令牌和测试点内容，不受明细分页影响，不根据旧重试次数推测节点。
 - `dispatch.nodes[].startupTimeouts` 是该节点在本次提交中已受理的沙箱启动超时次数，零次或无历史记录时省略。仅计 `infra` 且诊断全文为 `sandbox startup deadline exceeded` 的回报，从等待重派到补评完成均保留。租约过期、答案超时和被拒绝的重复回执不计。它是节点上报的故障计数，不是独立硬件诊断；不改变 `infraPending` 或 `handoffs` 的含义，不保存被重试回报的诊断原文。
 
@@ -67,7 +67,7 @@ node tools/forge.js verify private/F002/problem.json private/F002/improved.json 
 - 固定节点复测仅限管理员。`experiments {base,candidate}` 返回可选本地节点、总执行次数及该有序组合最近 5 份记录；`startexperiment {base,candidate,node}` 重新检查两个不同的同项目、同场次、同版本、同语言正式通过提交和节点能力。仅允许本地可执行、无 checker、单段的 `standard` 题，最多 32 个正式点，`timeMs <= 30000`。每个节点（含跨项目共享）和每个有序组合同时最多一个活动复测；启动与身份修订检查、排他准入、审计原子提交。`experiment {id}` 查进度或结果，`cancelexperiment {id}` 作废活动租约。接口不返回源码、测试点、环境标识、诊断或令牌。
 - 独立 `experiment` 记录使用原始源码和题目快照，锁定启动时的节点及上报环境，保留题目硬性限制，恢复中的链路不领复测。沿用单槽租约及最多三次尝试，逐次让位于普通任务和验题。每轮按正式点顺序运行，每点两份答案各测一次（仅在复测任务覆盖 `repeat=1`），四轮依次 AB、BA、AB、BA。非满分或执行失败不生成结论。只保留成功测量的耗时和峰值内存，不创建提交、不占比赛额度、不修改榜单或自动触发终测、归档。
 - 每轮按原测试点权重平均耗时，四轮取中位值和范围，内存取各自全程峰值。降幅为 `100 × (1 − 候选中位值 / 基准中位值)`，计时无效时为 `null`。只有源码文件或参数不同、无重试、每次耗时均为正、候选四轮均胜且最慢一轮仍快于基准最快一轮、降幅至少 5% 才提示提速；峰值内存不增加并且题目同时包含终测和泛化集才建议独立终测。这是筛选规则，不是统计显著性证明或独占算力保证。
-- `timing {base,candidate}` 只允许管理员或两份提交共同的所有者在上述可比范围内查询。根据实际计入的回报区分同节点且上报环境一致、不同节点、同节点环境变化、混合执行或证据不足。节点指 Runner 身份，上报环境并非硬件证明；分段重试不认定为同机。只返回分类、固定节点与预热标记、配置次数及两边的汇总抖动，不返回节点或环境标识、逐点结果。抖动是各点重复耗时总体标准差的加权平均，不是整份提交的标准差或置信区间。单次运行或缺失有效测量时返回 `null`。该接口不改分数、榜单或配额。
+- `timing {base,candidate}` 只允许管理员或两份提交共同的所有者在上述可比范围内查询。根据实际计入的回报区分同节点且上报环境一致、不同节点、同节点环境变化、混合执行或证据不足。节点指 Orch 单元标识，上报环境并非硬件证明；分段重试不认定为同机。只返回分类、固定节点与预热标记、配置次数及两边的汇总抖动，不返回节点或环境标识、逐点结果。抖动是各点重复耗时总体标准差的加权平均，不是整份提交的标准差或置信区间。单次运行或缺失有效测量时返回 `null`。该接口不改分数、榜单或配额。
 - 开发测试的普通判题按 Python `str.split()` 语义定位首个差异，实际输出最多保留 2,000 个 Unicode 码点。预览可能截断时，不把末尾未显示的内容判成缺项。单页资源提示只比较该页通过点，失败回执的零占位值不作实测数据展示。
 
 | 编号 | 题目 | 类型 | 验证目标 |
@@ -83,15 +83,15 @@ node tools/forge.js verify private/F002/problem.json private/F002/improved.json 
 
 ### Python 语法检查复用
 
-本地短租约的 `claim` 响应可带 `pythonChecked: {job, sourceHash, environment}`。仅限 `dev` 或 `official` 的 Python 普通提交，题型和配置均为 `standard`、单段、非基准策略。该点须首次领取，且控制面已收到同一提交至少一个 `ok` 用例，记录的环境摘要与领取方一致。并行领取时如果尚未收到成功回报，不等待其他节点。验题、终测、复测、重试均不发此提示。
+Orch 的本地短租约任务可带 `pythonChecked: {job, sourceHash, environment}`。仅限 `dev` 或 `official` 的 Python 普通提交，题型和配置均为 `standard`、单段、非基准策略。该点须首次领取，且控制面已收到同一提交至少一个 `ok` 用例，记录的环境摘要与领取方一致。并行领取时如果尚未收到成功回报，不等待其他节点。验题、终测、复测、重试均不发此提示。
 
-Runner 核对 45 秒租约、任务、源码摘要和本地镜像与依赖配置摘要，要求执行镜像固定为 `sha256:` ID。提示缺失、格式异常或不匹配时沿用原构建和缓存流程。提示只在本地缓存未命中时省去 `main.py` 语法检查，按本次源码、SDK 和参数重建执行请求，不写入本机缓存、不新增 `X-Forge-Warm` 标签。每个用例仍需新沙箱执行并独立判分。环境摘要不是硬件证明或授权依据。
+Orch 工作负载 核对 45 秒租约、任务、源码摘要和本地镜像与依赖配置摘要，要求执行镜像固定为 `sha256:` ID。提示缺失、格式异常或不匹配时沿用原构建和缓存流程。提示只在本地缓存未命中时省去 `main.py` 语法检查，按本次源码、SDK 和参数重建执行请求，不写入本机缓存、不报告缓存驻留。每个用例仍需新沙箱执行并独立判分。环境摘要不是硬件证明或授权依据。
 
 ### 用例内恢复
 
 `steps` 默认为 1，沿用普通协议。2–128 仅限 `standard/special/optimization/multi`、`stdio` 且 `repeat:1`。每段用新容器，读一行 `{"input":"原输入","state":null,"step":0}`；只输出单个 JSON：`{"checkpoint":"下一段状态"}` 或 `{"output":"最终答案"}`。状态按 UTF-8 最多 65,536 字节。最后一段必须给答案，仍由原判题器验证。后续段 step 加一，state 为上次保存的字符串。不能依赖本地文件跨段保留。
 
-Runner 需在 claim 声明 `segmented:true`。`checkpoint` 以租约、步骤和累计用量校验，内容存 R2，D1 比较修订号再写入索引。恢复从最后确认的边界继续，未确认段可能重算；累计耗时和 CPU，内存取峰值。检查点不是公开反馈。
+Orch 单元清单须有 `segmented:true`。`progress` 以租约、步骤和累计用量校验，内容存 R2，D1 比较修订号再写入索引。恢复从最后确认的边界继续，未确认段可能重算；累计耗时和 CPU，内存取峰值。检查点不是公开反馈。
 
 ## CLI、API 与 MCP
 
@@ -99,11 +99,10 @@ Runner 需在 claim 声明 `segmented:true`。`checkpoint` 以租约、步骤和
 
 | 操作 | 输入要点 |
 |---|---|
-| me / projects / workspace | 前两者空对象；me 的 naccount 表示当前站点可发起登录；工作区用 project，仅管理员显式传 `includeRunners: true` 时返回含共享节点的 runners |
-| dispatch | 管理员从节点所属项目提交 project、节点 id、revision（初值 0，后取 dispatchRev）、paused 和完整 sharedProjects（至多 8 个其他私有项目 ID）。只适用于有效的可信本地节点；暂停不打断现有租约，忙时不可撤回共享。过期版本返回 409 |
+| me / projects / workspace | 前两者空对象；me 的 naccount 表示当前站点可发起登录；工作区用 project，仅管理员显式传 `includeUnits: true` 时返回 Orch 只读目录 `units` |
 | naccount | 管理员 Bearer 一次性绑定公共客户端：clientId、callback，见运行手册 |
 | naccountadmin | 仅限本站 HTTPS 管理员 Bearer。`{}` 查询 rev、bound、active；提交 rev 和精确 subject 绑定唯一站点管理员，subject 为 null 撤销。浏览器会话不可调用 |
-| project / access / revoke | name、language、public；project、name、role 和能力；撤销用 id |
+| project / access / revoke | name、language、public；project、name、role 和可选 subject；撤销用 id |
 | draft / edit / publish | project、problem；编辑读取用 id；保存已有草稿带 id 和 rev；审核用 id 和 rev |
 | verifydraft | 草稿 id、rev、reference 和可选 wrong（解法对象）；返回验题报告，id 为本轮验题 ID |
 | verification / cancelverify | 验题 id；查询或取消当前草稿关联的验题，返回报告摘要；也可通过 edit 的 report 找回 |

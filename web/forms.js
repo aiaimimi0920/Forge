@@ -4,7 +4,6 @@ import { authorProblem, review } from './author.js';
 import { coverageReview } from './coverage.js';
 import { openVerification, verificationInfo } from './verification.js';
 import { openWorkbench, openReport, openSource } from './solve.js';
-import { configureNode } from './fleet.js';
 import { agentReport, bindRetest, screenReport, retestDetail } from './research.js';
 import { openRelay, relayReport } from './relay.js';
 import { openPreflight } from './preflight.js';
@@ -20,7 +19,6 @@ export async function commands(name, id, context) {
     return r;
   };
   const form = (title, html, fn, submit) => modal(title, html, fn, submit);
-  if (name === 'dispatch') return configureNode(w, projects, id, mutate);
   if (name === 'project')
     return form(
       '新建项目',
@@ -124,8 +122,6 @@ export async function commands(name, id, context) {
     );
   if (['submit', 'problem', 'retry'].includes(name)) return openWorkbench(context, name, id);
   if (name === 'job') return openReport(context, id);
-  if (name === 'cloudstate') return show('云端计算池 · 预留并非账单', await api('cloudstate', { project }));
-  if (name === 'calibration') return show('节点校准记录', w.people.find((n) => n.id === id).calibrations);
   if (name === 'rotate') {
     const person = w.people.find((n) => n.id === id);
     return form(
@@ -160,71 +156,6 @@ export async function commands(name, id, context) {
     };
     return read();
   }
-  if (name === 'cloudbill') {
-    return form(
-      '核对云费用与赠金',
-      field(
-        'config',
-        '核对后的账单 · JSON',
-        {
-          asOf: Date.now(),
-          validUntil: Date.now() + 3600000,
-          billedMicros: 0,
-          balanceMicros: 0,
-          receipt: '',
-        },
-        'json',
-      ) +
-        '<small>需暂停并确认全部停机。填写累计费用、剩余赠金（微美元）、账单 SHA-256 和有效期（不超过 24 小时）。对账不退还预留。</small>',
-      (d) => mutate(name, { ...JSON.parse(d.config), project, rev: w.cloud.rev }),
-      '记录对账',
-    );
-  }
-  if (name === 'cloudcontrol') {
-    const { rev, paused = false, creditMicros, budgetMicros, expires } = w.cloud;
-    return form(
-      '云端预算与启停',
-      field('config', '授权设置 · JSON', { paused, creditMicros, budgetMicros, expires }, 'json') +
-        '<small>paused 为 true 时停止新启动，已运行实例由在线调度器请求停机。实际停机以云端回执为准。额度为累计上限，修改不会重置预留。</small>',
-      (d) => mutate(name, { ...JSON.parse(d.config), rev, project }),
-      '应用配置',
-    );
-  }
-  if (name === 'pool') {
-    const nodes = w.people.filter(
-      (n) => n.role === 'runner' && n.location === 'cloud' && n.trusted && !n.revoked,
-    );
-    if (!nodes.length)
-      return show('请先登记云节点', '先签发 location 为 cloud 的可信 Runner，再录入预配置的已停止实例。');
-    return form(
-      '登记云端计算池',
-      field(
-        'config',
-        '实例、预算与有效期 · JSON',
-        {
-          expires: Date.now() + 86400000,
-          creditMicros: 0,
-          budgetMicros: 0,
-          idleSeconds: 120,
-          pool: [
-            {
-              node: nodes[0].id,
-              projectId: '',
-              zone: '',
-              instance: '',
-              instanceId: '',
-              maxSeconds: 1800,
-              reserveMicros: 0,
-            },
-          ],
-        },
-        'json',
-      ) +
-        '<small>单位为微美元，时间为毫秒时间戳。每个项目只能登记一个池。初始暂停，须先核对账单和赠金，再单独启用。</small>',
-      (d) => mutate('pool', { ...JSON.parse(d.config), project }),
-      '登记计算池',
-    );
-  }
   if (name === 'grant')
     return form(
       '授权 NAccount 用户',
@@ -242,22 +173,8 @@ export async function commands(name, id, context) {
   if (name === 'access')
     return form(
       '签发项目 API 密钥',
-      field(
-        'config',
-        '身份与能力 · JSON',
-        {
-          name: 'Runner 01',
-          role: 'runner',
-          location: 'local',
-          trusted: false,
-          calibrated: false,
-          languages: ['python', 'cpp', 'rust'],
-          profiles: ['standard'],
-          memoryMB: 512,
-        },
-        'json',
-      ) +
-        '<small>仅供程序调用，不能登录网页。只有 trusted 为 true 的节点才能领取任务，并将接触源码和隐藏测试。</small>',
+      field('config', '身份 · JSON', { name: 'Agent 01', role: 'agent' }, 'json') +
+        '<small>仅供程序调用，不能登录网页。</small>',
       async (d) => {
         const config = JSON.parse(d.config);
         if (config?.subject !== undefined) throw Error('请改用“授权 NAccount 用户”');

@@ -6,13 +6,11 @@ import { directorFixture } from './director-fixture.js';
 import { judge } from './docker-judge.js';
 
 test('private draft → wrong → repair from own source → board → final and generalization', async (t) => {
-  const { page, el, click, errors, admin, project, grant, client, origin } = await directorFixture(
-    t,
-    '本机修正验收',
-  );
+  const { simulateUnit, page, el, click, errors, admin, project, grant, client, origin } =
+    await directorFixture(t, '本机修正验收');
   const author = client((await grant('author')).token),
     director = client((await grant('director')).token),
-    node = client((await grant('runner', '本机验收节点')).token),
+    node = simulateUnit,
     agent = await grant('agent');
   const cases = ['sample', 'dev', 'official', 'final', 'general'].map((tier, i) => {
     const n = [5, -3, -19371, 43781, -32811][i];

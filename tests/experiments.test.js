@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { arenaApi } from '../server/arena.js';
 import { recordExperiment } from '../server/experiment-run.js';
-import { fleet } from '../server/fleet.js';
-import { runner } from '../server/scheduler.js';
+import { fleet } from '../server/units.js';
+import { simulate, unit } from './orch-fixture.js';
 import { setup } from './database.js';
 
 const admin = { role: 'admin', id: 'admin' };
@@ -26,7 +26,8 @@ async function fixture(t) {
   env.STORE = { put: (k, v) => objects.set(k, v), get: (k) => ({ text: () => objects.get(k) }) };
   const api = (op, data, user = admin) => arenaApi(db, user, op, data);
   const { id: project } = await api('project', { name: 'Experiment', language: 'python' });
-  const grant = (name, opts = {}) => api('access', { project, role: 'runner', trusted: true, name, ...opts });
+  const grant = (name, opts = {}) =>
+    opts.role ? api('access', { project, name, ...opts }) : unit(db, project, name, opts);
   const member = await grant('Author', { role: 'member' });
   const { id: node } = await grant('Local'),
     { id: other } = await grant('Other'),
@@ -52,7 +53,7 @@ async function fixture(t) {
   const submit = (code, extra = {}) =>
     api('submit', { arena, language: 'python', files: { 'main.py': code }, ...extra }, member);
   const call = async (op, data, id = node, recovering = false) =>
-    runner(db, await db.get('identity', id), op, data, true, recovering);
+    simulate(db, await db.get('fixtureUnit', id), op, data, true, recovering);
   const claim = (id, env = hello, recovering) => call('claim', env, id, recovering);
   const finish = (task, patch = {}) => call('result', { ...ticket(task), report: { ...report, ...patch } });
   const pass = async (code, extra) => {

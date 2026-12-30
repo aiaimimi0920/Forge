@@ -7,7 +7,21 @@ import sys
 from pathlib import Path
 
 from examples.catalog import pack
-from tests.recovery import client
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+def client(key):
+    def query(op, **data):
+        req = Request('http://127.0.0.1:8791/api/' + op, json.dumps(data).encode(),
+                      headers={'Content-Type':'application/json', 'Authorization':'Bearer '+key})
+        with build_opener(ProxyHandler({}), NoRedirect()).open(req, timeout=30) as res:
+            return json.load(res)
+    return query
 
 
 def check(destination):
@@ -28,7 +42,7 @@ def check(destination):
         if selected:
             break
     else:
-        raise RuntimeError("run tests.e2e first")
+        raise RuntimeError('archive the reviewed F002 fixture first')
     subprocess.run(
         ["node", "tools/forge.js", "export", "-", str(destination)],
         input=json.dumps(dict(id=selected["id"])),

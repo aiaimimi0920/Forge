@@ -4,9 +4,9 @@ import { arenaApi } from '../server/arena.js';
 import { timingNote } from '../web/execution.js';
 import { setup } from './database.js';
 
-const part = (runner = 'private-node', environment = 'private-image', jitter = 0) => ({
+const part = (unitId = 'private-node', environment = 'private-image', jitter = 0) => ({
   status: 'ok',
-  runner,
+  unitId,
   environment,
   metrics: { jitter },
   detail: 'private-detail',

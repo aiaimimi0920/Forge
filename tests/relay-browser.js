@@ -7,13 +7,11 @@ import { directorFixture } from './director-fixture.js';
 import { judge } from './docker-judge.js';
 
 test('two blind proposals → paired selection → handoff → manual final → archive', async (t) => {
-  const { page, el, click, errors, admin, project, grant, client, origin } = await directorFixture(
-    t,
-    '接力验收',
-  );
+  const { simulateUnit, page, el, click, errors, admin, project, grant, client, origin } =
+    await directorFixture(t, '接力验收');
   const author = client((await grant('author')).token),
     director = client((await grant('director')).token),
-    node = client((await grant('runner')).token);
+    node = simulateUnit;
   const a = await grant('agent', '甲'),
     b = await grant('agent', '乙');
   await grant('agent', '备选');

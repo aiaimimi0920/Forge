@@ -89,6 +89,12 @@ def main():
         command = ["./app"]
     else:
         install(request["files"])
+        if request.get("checkSyntax"):
+            try:
+                compile(Path("main.py").read_text(encoding="utf-8"), "main.py", "exec")
+            except (SyntaxError, ValueError, OSError) as e:
+                emit(ok=False, status="compile", error=str(e)[:2048])
+                return
         command = ["python3", "-B", "-u", "main.py"]
     os.environ["FORGE_PARAMS"] = json.dumps(request.get("params", {}))
     import threading

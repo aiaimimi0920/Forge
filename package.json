@@ -13,7 +13,7 @@
     "test": "node --test tests/*.test.js && python -B -m unittest discover -s tests",
     "forge": "node tools/forge.js",
     "mcp": "node tools/mcp.js",
-    "e2e": "python -B -m tests.e2e"
+    "e2e": "node tests/orch-e2e.js"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.3",

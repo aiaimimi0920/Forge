@@ -28,7 +28,7 @@ export async function resolve(req, env, db, path = new URL(req.url).pathname) {
       .first();
     ensure(row, '密钥失效', 401);
     const user = db.decode(row);
-    ensure(!user.revoked);
+    ensure(!user.revoked && ['agent', 'author', 'member', 'viewer', 'director'].includes(user.role));
     return user;
   }
   // Read the session, public client and project grant in one D1 snapshot. Match

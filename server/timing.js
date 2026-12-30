@@ -1,8 +1,8 @@
 import { z } from 'zod';
 import { ensure } from './db.js';
 import { key, label, manifest, problem as definition } from './schema.js';
-import { fleet } from './fleet.js';
-import { casesFor, compatible, matchingProfile } from './scheduler.js';
+import { fleet } from './units.js';
+import { casesFor, compatible, matchingProfile } from './evaluation.js';
 import { weightedAverage } from './score.js';
 
 const lookup = z.strictObject({ id: key });
@@ -66,14 +66,14 @@ export async function timingDraft(db, user, op, input) {
 // for the node or its environment belong in the member-facing response.
 function placement(left, right, segmented) {
   const parts = [...left, ...right];
-  if (parts.some((p) => !p?.runner || !p.environment)) return 'unknown';
+  if (parts.some((p) => !p?.unitId || !p.environment)) return 'unknown';
   // A resumed point may include time from a previous lease on another node.
   if (segmented && parts.some((p) => p.retries)) return 'unknown';
   for (const rows of [left, right]) {
-    if (rows.some((p) => p.runner !== rows[0].runner || p.environment !== rows[0].environment))
+    if (rows.some((p) => p.unitId !== rows[0].unitId || p.environment !== rows[0].environment))
       return 'mixed';
   }
-  if (left[0].runner !== right[0].runner) return 'differentNode';
+  if (left[0].unitId !== right[0].unitId) return 'differentNode';
   return left[0].environment === right[0].environment ? 'same' : 'differentEnvironment';
 }
 

@@ -7,18 +7,17 @@ import { monitoredTasks, watchWindow } from './research-watch.js';
 import { board } from './score.js';
 import { checkSource } from './source.js';
 import { verifyApi, checkIdle, verificationView } from './verification.js';
-import { makeJob, visibleJob, validCalibration } from './scheduler.js';
+import { makeJob, visibleJob, validCalibration } from './evaluation.js';
 import { jobProgress } from './progress.js';
 import { dispatchReport, executionSummary } from './execution.js';
 import { compareTiming, timingDraft } from './timing.js';
 import { experimentApi } from './experiments.js';
-import { dispatch, monitoredFleet, scopes } from './fleet.js';
+import { fleet, monitoredFleet } from './units.js';
 const one = z.strictObject({ id: key }),
   jobPage = page.extend({ poll: z.boolean().optional() }),
   scope = z.strictObject({ project: key });
 export const admin = (u) => ensure(u.role === 'admin');
-export const member = (u, s) =>
-  u.role === 'admin' || (u.scope === s && !['guest', 'runner'].includes(u.role));
+export const member = (u, s) => u.role === 'admin' || (u.scope === s && u.role !== 'guest');
 export function canRead(j, u, a) {
   return (
     member(u, j.scope) &&
@@ -79,7 +78,6 @@ async function workspaceRows(db, project, user, inside) {
     task: [],
     director: [],
     experiment: [],
-    pool: [],
   };
   const kinds =
     user.role === 'admin'
@@ -124,7 +122,6 @@ async function workspaceRows(db, project, user, inside) {
 }
 export async function arenaApi(db, u, op, x) {
   if (['verifydraft', 'verification', 'cancelverify'].includes(op)) return verifyApi(db, u, op, x);
-  if (op === 'dispatch') return dispatch(db, u, x);
   if (['experiments', 'startexperiment', 'experiment', 'cancelexperiment', 'researchnodes'].includes(op)) {
     admin(u);
     return experimentApi(db, u, op, x);
@@ -182,7 +179,7 @@ export async function arenaApi(db, u, op, x) {
     return safeIdentity(i);
   }
   if (op === 'workspace') {
-    const { project, includeRunners } = scope.extend({ includeRunners: z.boolean().optional() }).parse(x),
+    const { project, includeUnits } = scope.extend({ includeUnits: z.boolean().optional() }).parse(x),
       inside = member(u, project);
     const {
       project: p,
@@ -195,7 +192,6 @@ export async function arenaApi(db, u, op, x) {
       task: tasks,
       director: sessions,
       experiment: pairs,
-      pool: pools,
     } = await workspaceRows(db, project, u, inside);
     const visible = versions
       .filter((v) => inside || v.public)
@@ -212,7 +208,7 @@ export async function arenaApi(db, u, op, x) {
             .map((j) => visibleJob(j, u))
         : [],
       people: u.role === 'admin' ? people.map(safeIdentity) : [],
-      ...(includeRunners && u.role === 'admin' ? { runners: await monitoredFleet(db, project) } : {}),
+      ...(includeUnits && u.role === 'admin' ? { units: await monitoredFleet(db, project) } : {}),
       drafts: inside
         ? drafts.filter((d) => u.role === 'admin' || d.owner === u.id).map(({ hash, ...d }) => d)
         : [],
@@ -222,7 +218,6 @@ export async function arenaApi(db, u, op, x) {
             .map((b) => (u.role === 'admin' ? b : { ...b, validation: { final: b.validation.final } }))
         : [],
       tasks: u.role === 'admin' ? monitoredTasks(tasks, sessions, arenas, jobs, pairs) : [],
-      cloud: pools[0],
     };
   }
   if (op === 'shard') {
@@ -285,7 +280,8 @@ export async function arenaApi(db, u, op, x) {
     } = await db.read(d.hash);
     let baseline;
     if (node) {
-      const n = await db.get('identity', node);
+      const n = (await fleet(db, d.scope)).find((n) => n.id === node);
+      ensure(n, 'Orch 计算单元不可用', 422);
       if (type === 'benchmark' || policy === 'benchmark') {
         baseline = n.calibrations?.[profile];
         ensure(
@@ -297,10 +293,7 @@ export async function arenaApi(db, u, op, x) {
         );
       }
       ensure(
-        scopes(n).includes(d.scope) &&
-          n.role === 'runner' &&
-          !n.revoked &&
-          n.trusted &&
+        n.trusted &&
           n.memoryMB >= memoryMB &&
           n.profiles.includes(profile) &&
           n.types.includes(type) &&
@@ -412,10 +405,10 @@ export async function arenaApi(db, u, op, x) {
         out.details = await Promise.all(
           Object.entries(j.parts)
             .slice(offset, offset + limit)
-            .map(async ([index, { detail, runner, environment, ...part }]) => ({
+            .map(async ([index, { detail, unitId, environment, orchTask, ...part }]) => ({
               index: Number(index),
               ...part,
-              ...(u.role === 'admin' ? { runner, environment } : {}),
+              ...(u.role === 'admin' ? { unitId, environment, orchTask } : {}),
               ...(await db.read(detail)),
             })),
         );

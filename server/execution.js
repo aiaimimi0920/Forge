@@ -1,26 +1,27 @@
+import { fleet } from './units.js';
 // Count only accepted reports, never a lease that expired or was superseded.
-// Environments are runner declarations, not verified hardware fingerprints.
+// Environments are unitId declarations, not verified hardware fingerprints.
 export function executionSummary(job) {
   const parts = Object.values(job.parts);
-  if (!parts.length || parts.some((p) => !p.runner)) return undefined;
-  const nodes = new Set(parts.map((p) => p.runner)).size;
+  if (!parts.length || parts.some((p) => !p.unitId)) return undefined;
+  const nodes = new Set(parts.map((p) => p.unitId)).size;
   const environments = new Set(parts.map((p) => p.environment).filter(Boolean)).size;
   return { nodes, mixedEnvironments: environments > 1 };
 }
 
 // Recorded in the same optimistic write as the new lease. Do not copy a
 // previous token, checkpoint, case, or environment into the history.
-export function recordHandoff(job, previous, runner) {
+export function recordHandoff(job, previous, unitId) {
   (job.handoffs ??= []).push({
-    from: previous.runner,
-    to: runner,
+    from: previous.unitId,
+    to: unitId,
     reason: previous.token ? 'expired' : 'infra',
   });
 }
 
-// Count only a known runner verdict. Never retain arbitrary diagnostic text
+// Count only a known unitId verdict. Never retain arbitrary diagnostic text
 // from discarded attempts or infer a startup fault from an expired lease.
-export function recordStartupTimeout(job, runner, report) {
+export function recordStartupTimeout(job, unitId, report) {
   if (
     job.kind !== 'job' ||
     report.status !== 'infra' ||
@@ -28,7 +29,7 @@ export function recordStartupTimeout(job, runner, report) {
   )
     return;
   const counts = (job.startupTimeouts ??= {});
-  counts[runner] = (counts[runner] ?? 0) + 1;
+  counts[unitId] = (counts[unitId] ?? 0) + 1;
   return true;
 }
 
@@ -44,14 +45,14 @@ export async function dispatchReport(db, job, now) {
   }
   for (const [id, count] of Object.entries(job.startupTimeouts ?? {})) node(id).startupTimeouts = count;
   for (const part of Object.values(job.parts)) {
-    if (!part.runner) continue;
-    const row = node(part.runner);
+    if (!part.unitId) continue;
+    const row = node(part.unitId);
     row.completed++;
     if (part.status === 'ok') row.passed++;
   }
   if (job.state === 'running') {
     for (const lease of Object.values(job.leases)) {
-      const row = node(lease.runner);
+      const row = node(lease.unitId);
       if (!lease.token) row.infraPending++;
       else if (lease.until <= now) row.overdue++;
       else row.active++;
@@ -65,13 +66,6 @@ export async function dispatchReport(db, job, now) {
     routes.get(key).count++;
   }
   if (!nodes.size) return undefined;
-  const names = await db
-    .sql(
-      `SELECT id, json_extract(data,'$.name') AS name FROM records
-     WHERE kind='identity' AND json_extract(data,'$.role')='runner' AND id IN (SELECT value FROM json_each(?))`,
-      JSON.stringify([...nodes.keys()]),
-    )
-    .all();
-  for (const { id, name } of names.results) nodes.get(id).name = name;
+  for (const { id, name } of await fleet(db, job.scope, now)) if (nodes.has(id)) nodes.get(id).name = name;
   return { nodes: [...nodes.values()], handoffs: [...routes.values()] };
 }

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { board, summarize } from '../server/score.js';
-import { compatible, casesFor, matchingProfile } from '../server/scheduler.js';
+import { compatible, casesFor, matchingProfile } from '../server/evaluation.js';
 test('offline dependency inventory must match exactly', () => {
   const req = { profile: 'data', dependencies: ['lib@1'] };
   for (const deps of [[], ['lib@2'], ['lib@1', 'extra']])
@@ -12,8 +12,6 @@ import { canRead } from '../server/arena.js';
 import { select, analyze, frontier, trial } from '../server/optimizer.js';
 import { responses } from '../tools/responses.js';
 import { submission, problem } from '../server/schema.js';
-import { decide } from '../server/cloud.js';
-import { execute } from '../tools/cloud.js';
 import { endpoint } from '../tools/client.js';
 import { drive } from '../tools/director.js';
 import { id } from '../server/db.js';
@@ -91,10 +89,9 @@ test('private, delayed, collaborative and cross-project source boundaries', () =
   assert(!canRead(j, { ...u, scope: 'q' }, { sharing: 'collab' }));
   assert(canRead(j, u, { sharing: 'collab' }));
 });
-test('runner trust, memory, profile and project gates', () => {
+test('unitId trust, memory, profile and project gates', () => {
   const node = {
     id: 'n',
-    role: 'runner',
     scope: 'p',
     types: ['standard'],
     languages: ['python'],
@@ -146,36 +143,6 @@ for (const strategy of ['bayes', 'grid', 'random', 'evolution', 'ablation'])
     assert.equal(history.length, strategy === 'ablation' ? 5 : 9);
     assert.equal(analyze(history, space).sensitivity.x.length, 3);
   });
-test('budget is reserved before start, expired leases stop, unknown never replays', () => {
-  const vm = { phase: 'stopped', maxSeconds: 10, reserveMicros: 20 },
-    pool = {
-      expires: 20000,
-      budgetMicros: 50,
-      creditMicros: 30,
-      spent: 10,
-      statement: { validUntil: 20000, balanceMicros: 30, billedMicros: 0, reservedAt: 0 },
-    };
-  assert.equal(decide({ ...pool, statement: undefined }, vm, 10, true, false), null);
-  assert.equal(decide({ ...pool, needsReceipt: true }, vm, 10, true, false), null);
-  assert.equal(decide(pool, vm, 10, true, false), 'start');
-  assert.equal(decide({ ...pool, spent: 11 }, vm, 10, true, false), null);
-  assert.equal(decide(pool, { ...vm, phase: 'running' }, 20001, false, true), 'stop');
-  assert.equal(decide(pool, { ...vm, phase: 'unknown' }, 1, true, false), null);
-  assert.equal(decide({ ...pool, paused: true }, vm, 10, true, false), null);
-  assert.equal(decide({ ...pool, paused: true }, { ...vm, phase: 'running' }, 10, true, true), 'stop');
-});
-test('cloud driver refuses mismatched labels and missing automatic stop', async () => {
-  let writes = 0;
-  const vm = { action: 'start', node: 'node', instanceId: '42', maxSeconds: 30 };
-  for (const labels of [{}, { 'forge-runner': 'node' }])
-    await assert.rejects(() =>
-      execute(vm, async (path) => {
-        if (path) writes++;
-        return { id: '42', labels, status: 'TERMINATED' };
-      }),
-    );
-  assert.equal(writes, 0);
-});
 test('director never forwards its ticket to research service', async () => {
   const seen = [];
   await drive(

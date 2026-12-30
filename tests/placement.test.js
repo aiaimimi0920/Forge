@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { carryTurn, orderQueue, pendingJobs } from '../server/placement.js';
+import { carryTurn, orderQueue } from '../../Orchestrator/apps/orch-compute/placement.js';
+import { pendingJobs } from './orch-fixture.js';
 import { setup } from './database.js';
-import { runner } from '../server/scheduler.js';
+import { simulate, unit } from './orch-fixture.js';
 
 async function tailPool(t) {
   const { db } = setup(t);
@@ -10,7 +11,6 @@ async function tailPool(t) {
   t.mock.method(Date, 'now', () => now);
   const environment = 'a'.repeat(64);
   const settings = {
-    role: 'runner',
     trusted: true,
     location: 'local',
     profiles: ['standard'],
@@ -18,16 +18,16 @@ async function tailPool(t) {
     languages: ['python', 'cpp'],
     memoryMB: 512,
   };
-  const local = db.create('identity', 'contest', settings);
-  const peer = db.create('identity', 'contest', settings);
+  const local = db.create('fixtureUnit', 'contest', settings);
+  const peer = db.create('fixtureUnit', 'contest', settings);
   const version = db.create('version', 'contest', { hash: 'problem' });
   await db.save(local, peer, version);
   const point = { tier: 'official', input: '1', expected: '1' };
   db.read = async (hash) => (hash === 'problem' ? { cases: [point, point] } : { language: 'python' });
   const claim = async (node, startup, other = {}, pressure) =>
-    runner(
+    simulate(
       db,
-      await db.get('identity', node.id),
+      await db.get('fixtureUnit', node.id),
       'claim',
       { environment, profiles: ['standard'], ...other },
       true,
@@ -37,7 +37,7 @@ async function tailPool(t) {
     );
   const fast = (hint = '350:450', other) => claim(peer, hint, other);
   const second = async (hint = '300:400', other) => {
-    const node = db.create('identity', 'contest', settings);
+    const node = db.create('fixtureUnit', 'contest', settings);
     await db.save(node);
     const poll = () => claim(node, hint, other);
     assert.equal(await poll(), null);
@@ -80,7 +80,7 @@ async function holdGrace(t, slow) {
   return { pending, release, timer };
 }
 
-test('a faster idle runner can take the last short job before a slower poll returns', async (t) => {
+test('a faster idle unitId can take the last short job before a slower poll returns', async (t) => {
   const { db, fast, slow, add } = await tailPool(t);
   await fast();
   const job = await add();
@@ -194,7 +194,7 @@ test('two cold jobs need two interchangeable fast peers and the same contest rou
     if (reason === 'pinned') b.requirements.node = local.id;
     if (reason === 'profile') b.requirements.profile = 'native';
     if (reason === 'incompatible') {
-      const n = await db.get('identity', peer.id);
+      const n = await db.get('fixtureUnit', peer.id);
       await db.save({ ...n, memoryMB: 128 });
       b.requirements.memoryMB = 256;
     }
@@ -242,7 +242,7 @@ test('one grace only: fall back in the same request and never cross a pause or c
     const pending = slow();
     await new Promise((resolve) => setImmediate(resolve));
     assert.equal(timer.mock.callCount(), 1);
-    if (action === 'pause') await db.save({ ...local, paused: true });
+    if (action === 'pause') await db.save({ ...(await db.get('fixtureUnit', local.id)), paused: true });
     if (action === 'cancel') await db.save({ ...job, state: 'cancelled' });
     if (action === 'conflict') {
       const save = db.save;
@@ -258,7 +258,7 @@ test('one grace only: fall back in the same request and never cross a pause or c
     }
     release();
     const allowed = action === 'fallback' || action === 'conflict';
-    if (action === 'pause') await assert.rejects(pending, { status: 409 });
+    if (action === 'pause') assert.equal(await pending, null);
     else assert.equal((await pending)?.job, allowed ? job.id : undefined);
     assert.equal(timer.mock.callCount(), 1);
     const current = await db.get('job', job.id);
@@ -300,7 +300,7 @@ test('no grace on backlog, insufficient evidence, unhealthy peers, retries or pi
       );
     if (reason === 'ratio') await fast('600:600');
     if (reason === 'pressure') {
-      const n = await db.get('identity', peer.id);
+      const n = await db.get('fixtureUnit', peer.id);
       n.inventory.pressure = 'memory';
       await db.save(n);
     }
@@ -349,7 +349,7 @@ test('the first failed owner yields only for a fresh alternative on the same poi
     async function fail(node, task) {
       const { job, index, token } = task;
       const report = { status: 'infra', score: 0, ms: 0, cpu: 0, memory: 0, p95: 0, p99: 0 };
-      const reply = await runner(db, await db.get('identity', node.id), 'result', {
+      const reply = await simulate(db, await db.get('fixtureUnit', node.id), 'result', {
         job,
         index,
         token,
@@ -443,7 +443,7 @@ test('a waiting submission cancelled during assignment rolls back the lease and 
   const { db } = setup(t);
   const head = waiting(db, 'first', 'same');
   const next = waiting(db, 'second', 'same');
-  const node = db.create('identity', 'contest', { role: 'runner' });
+  const node = db.create('fixtureUnit', 'contest', {});
   await db.save(head, next, node);
   const now = Date.now();
   const leased = { ...head, state: 'running', leases: { 0: { until: now + 45000 } }, attempts: { 0: 1 } };
@@ -451,7 +451,7 @@ test('a waiting submission cancelled during assignment rolls back the lease and 
   await db.save({ ...next, state: 'cancelled' });
   await assert.rejects(db.save(leased, { ...node, seen: now }, ...updates), { status: 409 });
   assert.deepEqual(await db.get('job', head.id), head);
-  assert.deepEqual(await db.get('identity', node.id), node);
+  assert.deepEqual(await db.get('fixtureUnit', node.id), node);
   assert.equal((await db.get('job', next.id)).state, 'cancelled');
   const retry = await pendingJobs(db, ['contest']);
   assert.deepEqual(retry, [head]);
@@ -463,8 +463,7 @@ test('Python syntax reuse requires an accepted point of this job in the exact cl
   const { db } = setup(t);
   const environment = 'a'.repeat(64);
   const sourceHash = 'b'.repeat(64);
-  const node = db.create('identity', 'contest', {
-    role: 'runner',
+  const node = db.create('fixtureUnit', 'contest', {
     trusted: true,
     location: 'local',
     profiles: ['standard'],
@@ -479,7 +478,7 @@ test('Python syntax reuse requires an accepted point of this job in the exact cl
   db.read = async (hash) =>
     hash === 'problem' ? { ...requirements, cases: [point, point] } : { language: 'python' };
   for (const reason of ['first', 'different', 'legacy', 'retry', 'wrong', 'cpp', 'short-label', 'match']) {
-    const prior = { runner: 'previous', environment, status: reason === 'wrong' ? 'wrong' : 'ok' };
+    const prior = { unitId: 'previous', environment, status: reason === 'wrong' ? 'wrong' : 'ok' };
     const job = db.create('job', 'contest', {
       owner: 'user',
       stage: 'official',
@@ -496,9 +495,9 @@ test('Python syntax reuse requires an accepted point of this job in the exact cl
     const label = reason === 'different' ? 'c'.repeat(64) : reason === 'short-label' ? 'local' : environment;
     if (reason === 'short-label') prior.environment = label;
     await db.save(job);
-    const task = await runner(
+    const task = await simulate(
       db,
-      await db.get('identity', node.id),
+      await db.get('fixtureUnit', node.id),
       'claim',
       { environment: label, profiles: ['standard'] },
       reason !== 'legacy',

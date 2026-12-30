@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { setup } from './database.js';
 import { arenaApi } from '../server/arena.js';
-import { dispatch, fleet } from '../server/fleet.js';
-import { runner } from '../server/scheduler.js';
+import { fleet } from '../server/units.js';
+import { simulate, unit } from './orch-fixture.js';
 
 const admin = { role: 'admin', id: 'admin' };
 const hello = { environment: 'fixture', profiles: ['standard'], segmented: true };
@@ -12,8 +12,7 @@ async function fixture(t) {
   const [home, peer, other, open] = [false, false, false, true].map((p) =>
     db.create('project', 'root', { public: p, language: 'python' }),
   );
-  const node = db.create('identity', home.id, {
-    role: 'runner',
+  const node = db.create('fixtureUnit', home.id, {
     location: 'local',
     trusted: true,
     languages: ['python'],
@@ -57,46 +56,27 @@ async function fixture(t) {
     });
   };
   const call = async (op = 'claim', input = hello) =>
-    runner(db, await db.get('identity', node.id), op, input);
+    simulate(db, await db.get('fixtureUnit', node.id), op, input);
   const config = { id: node.id, project: home.id, paused: false, revision: 0, sharedProjects: [peer.id] };
   return { db, node, config, home, peer, other, open, add, call };
 }
 
 const report = { status: 'ok', score: 1, ms: 2, memory: 0, cpu: 1, p95: 2, p99: 2 };
 const ticket = ({ job, index, token }) => ({ job, index, token });
-test('job waiting respects hard locations, preferences and shared capacity', async (t) => {
-  const { db, home, peer, add, call, config } = await fixture(t);
-  const waiting = async ({ id }) => (await arenaApi(db, admin, 'job', { id, poll: true })).progress.waiting;
-  const cloud = await add(home, 'cloud');
-  const soft = await add(home, 'preferCloud');
-  const shared = await add(peer);
-  assert.equal(await waiting(cloud), 'unavailable');
-  assert.equal(await waiting(soft), 'offline');
-  assert.equal(await waiting(shared), 'unavailable');
-  await dispatch(db, admin, { ...config, paused: true });
-  assert.equal(await waiting(shared), 'paused');
-  await dispatch(db, admin, { ...config, revision: 1 });
-  assert.equal(await call('claim', { ...hello, profiles: ['other'] }), null);
-  assert.equal(await waiting(soft), 'environment');
-  const first = await call();
-  assert.equal(await waiting(first.job === soft.id ? shared : soft), 'busy');
-  assert.equal(await waiting(cloud), 'unavailable');
-});
-
 async function pool(db, node, size) {
   const { id, rev, kind, scope, created, ...settings } = node;
   const peers = Array.from({ length: size - 1 }, (_, i) =>
-    db.create('identity', scope, { ...settings, digest: `fixture-${i}` }),
+    db.create('fixtureUnit', scope, { ...settings, digest: `fixture-${i}` }),
   );
   await db.save(...peers);
   return [node, ...peers].map(
     (n) =>
       async (op = 'claim', input = hello, fast = false, recovering = false, startup, pressure) =>
-        runner(db, await db.get('identity', n.id), op, input, fast, recovering, startup, pressure),
+        simulate(db, await db.get('fixtureUnit', n.id), op, input, fast, recovering, startup, pressure),
   );
 }
 
-test('recovering LAN runner prefers fresh quick cases, never bypasses retries or the attempt cap', async (t) => {
+test('recovering LAN unitId prefers fresh quick cases, never bypasses retries or the attempt cap', async (t) => {
   let now = Date.now();
   t.mock.method(Date, 'now', () => now);
   const { db, node, home, add } = await fixture(t);
@@ -104,7 +84,11 @@ test('recovering LAN runner prefers fresh quick cases, never bypasses retries or
   const previous = await add(home, 'local', 4, 155000);
   for (let i = 0; i < 4; i++) {
     const task = await first();
-    now += i < 2 ? 60000 : 1000;
+    if (i < 2) {
+      now += 30000;
+      await first('heartbeat', ticket(task));
+      now += 30000;
+    } else now += 1000;
     await first('result', { ...ticket(task), report });
   }
   const job = await arenaApi(db, admin, 'submit', {
@@ -193,12 +177,12 @@ test('startup telemetry is optional, bounded, aggregated and cleared on the next
   const { db, node, home, add } = await fixture(t);
   const [first, peer] = await pool(db, node, 2);
   const claim = (hint) => first('claim', hello, true, false, hint);
-  const seen = async () => (await db.get('identity', node.id)).inventory.startup;
+  const seen = async () => (await db.get('fixtureUnit', node.id)).inventory.startup;
   await claim('4000:8000:0');
   assert.deepEqual(await seen(), { count: 3, averageMs: 4000, delayed: true });
-  const rev = (await db.get('identity', node.id)).rev;
+  const rev = (await db.get('fixtureUnit', node.id)).rev;
   await claim('4000:8000:0');
-  assert.equal((await db.get('identity', node.id)).rev, rev);
+  assert.equal((await db.get('fixtureUnit', node.id)).rev, rev);
   for (const hint of [undefined, '', '8001:7000', '4000:4000:1:2', '1.2', '01', '-1', '5:', '5, 1']) {
     await claim('8000');
     assert.deepEqual(await seen(), { count: 1, averageMs: 8000, delayed: false });
@@ -268,25 +252,12 @@ test('startup preference has a deadline and requires a compatible, idle, healthy
   await run();
 });
 
-test('hints alone cannot enable LAN behavior on a legacy or cloud runner', async (t) => {
-  const { db, node, home } = await fixture(t);
-  const [first] = await pool(db, node, 2);
-  await first('claim', hello, false, true, '8000:8000', 'io');
-  const legacy = await db.get('identity', node.id);
-  assert.deepEqual(legacy.inventory, { ...hello, dependencies: {} });
-  legacy.location = 'cloud';
-  legacy.seen = 0;
-  await db.save(legacy);
-  await first('claim', hello, true, true, '8000:8000', 'cpu');
-  const cloud = (await fleet(db, home.id)).find((n) => n.id === node.id);
-  assert.deepEqual(cloud.inventory, legacy.inventory);
-});
-
 test('host pressure cannot block pinned jobs or a retry, even with a spare peer', async (t) => {
   const { db, node, home, add } = await fixture(t);
   const [first, peer, spare] = await pool(db, node, 3);
   const pressured = () => first('claim', hello, true, false, undefined, 'memory');
   await spare();
+  await pressured();
   const pinned = await add(home, 'dedicated');
   const own = await pressured();
   assert.equal(own.job, pinned.id);
@@ -323,70 +294,6 @@ test('four simultaneous runners drain 24 cases without client retries or duplica
   assert.equal(put.mock.callCount(), 24);
 });
 
-test('short leases renew, expire and transfer once; the old owner cannot report or renew', async (t) => {
-  let now = Date.now();
-  t.mock.method(Date, 'now', () => now);
-  const { db, node, home, peer, add, config } = await fixture(t);
-  const [first, second] = await pool(db, node, 2);
-  await dispatch(db, admin, config);
-  const job = await add(home);
-  const task = await first('claim', hello, true);
-  assert.equal(task.leaseSeconds, 45);
-  const key = ticket(task);
-  now += 10000;
-  assert.equal((await first('heartbeat', key)).until, now + 45000);
-  now += 36000;
-  assert.equal(await second(), null);
-  const view = (project) => arenaApi(db, admin, 'workspace', { project: project.id, includeRunners: true });
-  const ws = await view(home);
-  const owner = ws.runners.find((n) => n.id === node.id);
-  assert.deepEqual(owner.lease, { job: job.id, index: 0, remainingSeconds: 9, duration: 45 });
-  assert(!JSON.stringify(ws).includes(key.token));
-  const shared = (await view(peer)).runners[0];
-  assert.equal(shared.busy, true);
-  assert(!('lease' in shared));
-  assert(!JSON.stringify(shared).includes(job.id));
-  now += 9000;
-  const replacement = await second();
-  assert.equal(replacement.job, task.job);
-  assert.equal(replacement.index, task.index);
-  assert.notEqual(replacement.token, key.token);
-  assert(!('leaseSeconds' in replacement));
-  assert.equal((await second('heartbeat', ticket(replacement))).until, now + 90000);
-  await assert.rejects(first('heartbeat', key), { status: 409 });
-  await assert.rejects(first('checkpoint', { ...key, step: 1, state: '', ms: 0, cpu: 0, memory: 0 }), {
-    status: 409,
-  });
-  await assert.rejects(first('result', { ...key, report }), { status: 409 });
-  now += 1250;
-  const answer = { ...ticket(replacement), report };
-  assert.equal((await second('result', answer)).state, 'done');
-  await assert.rejects(second('result', answer), { status: 409 });
-  const done = await view(home);
-  assert.deepEqual(done.runners.find((n) => n.id !== node.id).recent, {
-    completed: 1,
-    passed: 1,
-    averageMs: 1250,
-    retries: 1,
-  });
-  assert.equal((await view(peer)).runners[0].recent.completed, 0);
-});
-
-test('recent history excludes older jobs and does not invent timings or retries for legacy reports', async (t) => {
-  const { db, node, home } = await fixture(t);
-  const jobs = Array.from({ length: 21 }, (_, i) => {
-    const job = db.create('job', home.id, {
-      state: 'done',
-      parts: { 0: { runner: node.id, status: 'ok', ...(i === 0 ? { turnaroundMs: 1234, retries: 1 } : {}) } },
-    });
-    job.created += i;
-    return job;
-  });
-  await db.save(...jobs);
-  const ws = await arenaApi(db, admin, 'workspace', { project: home.id, includeRunners: true });
-  assert.deepEqual(ws.runners[0].recent, { completed: 20, passed: 20, averageMs: null, retries: null });
-});
-
 test('a slow object write cannot commit a result after lease expiry', async (t) => {
   let now = Date.now();
   t.mock.method(Date, 'now', () => now);
@@ -402,7 +309,7 @@ test('a slow object write cannot commit a result after lease expiry', async (t) 
   assert.deepEqual((await db.get('job', j.id)).parts, {});
 });
 
-test('infrastructure failures yield to a compatible peer but never block a dedicated runner', async (t) => {
+test('infrastructure failures yield to a compatible peer but never block a dedicated unitId', async (t) => {
   const { db, node, home, add } = await fixture(t);
   const [first, peer] = await pool(db, node, 2);
   assert.equal(await peer(), null);
@@ -435,81 +342,4 @@ test('a silent peer cannot block reassignment indefinitely', async (t) => {
   assert.equal(await first(), null);
   now += 12000;
   assert.equal((await first()).job, j.id);
-});
-
-test('only administrators explicitly share trusted local runners between private projects', async (t) => {
-  const { db, config, home, peer, open, node } = await fixture(t);
-  for (const role of ['runner', 'author', 'viewer'])
-    await assert.rejects(dispatch(db, { role }, config), { status: 403 });
-  for (const sharedProjects of [[open.id], [home.id], [peer.id, peer.id]])
-    await assert.rejects(dispatch(db, admin, { ...config, sharedProjects }), { status: 422 });
-  await assert.rejects(dispatch(db, admin, { ...config, project: peer.id }), { status: 403 });
-  for (const change of [{ location: 'cloud' }, { trusted: false }, { revoked: true }, { role: 'member' }]) {
-    const bad = db.create('identity', home.id, {
-      role: 'runner',
-      location: 'local',
-      trusted: true,
-      ...change,
-    });
-    await db.save(bad);
-    await assert.rejects(dispatch(db, admin, { ...config, id: bad.id }), { status: 403 });
-  }
-  assert.deepEqual(await fleet(db, peer.id), []);
-  await dispatch(db, admin, config);
-  await assert.rejects(dispatch(db, admin, config), { status: 409 });
-  const ordinary = await arenaApi(db, admin, 'workspace', { project: peer.id });
-  assert(!('runners' in ordinary));
-  const ws = await arenaApi(db, admin, 'workspace', { project: peer.id, includeRunners: true });
-  assert.equal(ws.runners[0].id, node.id);
-  assert.equal(ws.runners[0].status, 'offline');
-  assert.equal(ws.people.length, 0);
-  assert(!JSON.stringify(ws).includes('private-test'));
-  const member = await arenaApi(db, { role: 'member', id: 'm', scope: peer.id }, 'workspace', {
-    project: peer.id,
-    includeRunners: true,
-  });
-  assert(!('runners' in member));
-});
-
-test('one slot across projects; drain allows renew and result, never a second claim', async (t) => {
-  const { db, config, call, home, peer, other, add, node } = await fixture(t);
-  await add(other);
-  await assert.rejects(add(peer, 'dedicated'), { status: 422 });
-  const shared = await add(peer);
-  assert.equal(await call(), null);
-  await dispatch(db, admin, config);
-  const task = await call();
-  assert.equal(task.job, shared.id);
-  const lease = { job: task.job, index: task.index, token: task.token };
-  const own = await add(home);
-  assert.equal(await call(), null);
-  for (const project of [home, peer]) assert.equal((await fleet(db, project.id))[0].status, 'busy');
-  await dispatch(db, admin, { ...config, paused: true, revision: 1 });
-  await assert.rejects(dispatch(db, admin, { ...config, sharedProjects: [], revision: 2 }), { status: 409 });
-  await call('heartbeat', lease);
-  await call('result', {
-    ...lease,
-    report: { status: 'ok', score: 1, ms: 2, memory: 0, cpu: 1, p95: 2, p99: 2 },
-  });
-  assert.equal((await db.get('job', task.job)).parts[0].runner, node.id);
-  const hidden = await arenaApi(db, admin, 'workspace', { project: home.id, includeRunners: true });
-  assert.equal(hidden.runners[0].recent.completed, 0);
-  assert.equal((await fleet(db, peer.id))[0].status, 'paused');
-  assert.equal(await call(), null);
-  const stale = await db.get('identity', node.id);
-  await dispatch(db, admin, { ...config, sharedProjects: [], revision: 2 });
-  assert.deepEqual(await fleet(db, peer.id), []);
-  await assert.rejects(db.save(stale), { status: 409 });
-  assert.equal((await call()).job, own.id);
-});
-
-test('withdrawal fences an in-flight cross-project claim and prevents later access', async (t) => {
-  const { db, config, call, peer, add, node } = await fixture(t);
-  await dispatch(db, admin, config);
-  const j = await add(peer, 'dedicated');
-  const stale = await db.get('identity', node.id);
-  await dispatch(db, admin, { ...config, sharedProjects: [], revision: 1 });
-  await assert.rejects(runner(db, stale, 'claim', hello), { status: 409 });
-  assert.equal((await db.get('job', j.id)).state, 'queued');
-  assert.equal(await call(), null);
 });

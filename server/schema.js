@@ -158,15 +158,8 @@ export const identity = z
   .strictObject({
     project: key,
     name: label,
-    role: z.enum(['runner', 'agent', 'author', 'member', 'viewer', 'director']),
+    role: z.enum(['agent', 'author', 'member', 'viewer', 'director']),
     subject: subject.optional(),
-    location: z.enum(['local', 'cloud']).default('local'),
-    trusted: z.boolean().default(false),
-    calibrated: z.boolean().default(false),
-    languages: z.array(lang).nonempty().default(['python', 'cpp', 'rust']),
-    profiles: z.array(ident).default(['standard']),
-    memoryMB: pos.max(4096).default(512),
-    types: z.array(z.enum(kinds)).default(kinds),
   })
   .refine((v) => !v.subject || ['member', 'viewer', 'author'].includes(v.role));
 export const report = z.strictObject({

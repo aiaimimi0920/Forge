@@ -51,7 +51,7 @@ export async function handoff(db, task, arena, jobs) {
 }
 
 // Only the result of the winning comparison is needed by the next proposer.
-// Do not forward runner identities, environment, case data or other agents' notes.
+// Do not forward unitId identities, environment, case data or other agents' notes.
 export function relayBrief(task, parent) {
   const { outcome, reduction, wins } = task.history.find((h) => h.id === parent).review;
   return outcome === 'faster' ? { parent, outcome, reduction, wins } : { parent, outcome };

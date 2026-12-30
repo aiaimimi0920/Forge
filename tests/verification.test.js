@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { arenaApi } from '../server/arena.js';
-import { runner } from '../server/scheduler.js';
-import { fleet } from '../server/fleet.js';
+import { simulate, publish } from './orch-fixture.js';
+import { fleet } from '../server/units.js';
 import { setup } from './database.js';
 
 const admin = { role: 'admin', id: 'admin' };
@@ -45,8 +45,7 @@ async function fixture(t, changes = {}, split = false) {
   const project = db.create('project', 'root', { language: 'python', public: true });
   const author = db.create('identity', project.id, { role: 'author' });
   const node = (options = {}) =>
-    db.create('identity', project.id, {
-      role: 'runner',
+    db.create('fixtureUnit', project.id, {
       location: 'local',
       trusted: true,
       types: ['standard'],
@@ -70,7 +69,7 @@ async function fixture(t, changes = {}, split = false) {
   }
   const draft = await api('draft', { project: project.id, problem: p });
   const start = { id: draft.id, rev: draft.rev, reference };
-  const call = async (n, op, data) => runner(db, await db.get('identity', n.id), op, data);
+  const call = async (n, op, data) => simulate(db, await db.get('fixtureUnit', n.id), op, data);
   const claim = (n = local) => call(n, 'claim', hello);
   const result = (task, patch = {}, n = local) =>
     call(n, 'result', { ...ticket(task), report: { ...report, ...patch } });
@@ -95,7 +94,7 @@ async function fixture(t, changes = {}, split = false) {
 test('slow startup keeps parallel reference work but yields the final point and serial wrong probe', async (t) => {
   const { db, api, start, local, peer, claim, result } = await fixture(t);
   const slow = async () =>
-    runner(db, await db.get('identity', local.id), 'claim', hello, true, false, '4000:4000');
+    simulate(db, await db.get('fixtureUnit', local.id), 'claim', hello, true, false, '4000:4000');
   assert.equal(await claim(peer), null);
   const { id } = await api('verifydraft', { ...start, wrong });
   for (let i = 0; i < cases.length - 1; i++) await result(await slow());
@@ -136,10 +135,12 @@ test('only an admin can fork a verified revision into a private, pinned, repeata
   await assert.rejects(copy({ rev: rev + 1 }), { status: 409 });
   for (const node of [cloud, untrusted, peer]) await assert.rejects(copy({ node: node.id }), { status: 409 });
   for (const repeat of [2, 11, 3.5]) await assert.rejects(copy({ repeat }), /repeat/);
-  const n = await db.get('identity', local.id);
+  const n = await db.get('fixtureUnit', local.id);
   await db.save({ ...n, paused: true });
+  await publish(db, project.id);
   await assert.rejects(copy(), { status: 409 });
-  await db.save({ ...(await db.get('identity', local.id)), paused: false });
+  await db.save({ ...(await db.get('fixtureUnit', local.id)), paused: false });
+  await publish(db, project.id);
   const created = await copy();
   assert.deepEqual(await api('edit', { id }), original);
   assert.equal((await db.list('draft', project.id)).length, 2);
@@ -314,15 +315,18 @@ test('renewal, missing replies and immediate infra retries are distinct in the a
   const { db, api, start, local, peer, claim, call, result } = await fixture(t);
   const { id } = await api('verifydraft', start);
   const view = () => api('verification', { id });
-  const short = await runner(db, local, 'claim', hello, true);
+  const short = await simulate(db, local, 'claim', hello, true);
   const normal = await claim(peer);
   now += 24999;
   assert.equal((await view()).renewalSeconds, undefined);
   now++;
   assert.equal((await view()).renewalSeconds, 20);
   await call(local, 'heartbeat', ticket(short));
+  await call(peer, 'heartbeat', ticket(normal));
   assert.equal((await view()).renewalSeconds, undefined);
-  now += 30000;
+  now += 20000;
+  await call(peer, 'heartbeat', ticket(normal));
+  now += 10000;
   assert.equal((await view()).renewalSeconds, 15);
   now += 15000;
   const mixed = await view();
@@ -345,14 +349,20 @@ test('queue hints reflect matching trusted local workers without exposing their 
     [{ trusted: false }, 'unavailable'],
     [{ trusted: true, languages: ['cpp'] }, 'mismatch'],
     [{ languages: ['python'], paused: true }, 'paused'],
-    [{ paused: false }, 'offline'],
-    [{ seen: Date.now(), inventory: { ...hello, profiles: ['other'], dependencies: {} } }, 'environment'],
+    [{ paused: false, offline: true }, 'offline'],
+    [{ offline: false, inventory: { ...hello, dependencies: { standard: ['other'] } } }, 'environment'],
     [{ inventory: { ...hello, dependencies: {} } }, 'ready'],
   ]) {
-    await db.save(Object.assign(local, patch), Object.assign(peer, patch));
+    for (const n of [local, peer]) {
+      n.inventory ??= { ...hello, dependencies: {} };
+      n.seen = Date.now();
+      Object.assign(n, patch);
+    }
+    await db.save(local, peer);
+    await publish(db, local.scope);
     const v = await api('verification', { id });
     assert.equal(v.waiting, reason);
-    assert.doesNotMatch(JSON.stringify(v), /mock|inventory|token|runner|hidden|private/);
+    assert.doesNotMatch(JSON.stringify(v), /mock|inventory|token|unitId|hidden|private/);
     assert(!JSON.stringify(v).includes(local.id));
   }
 });

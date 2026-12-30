@@ -62,7 +62,7 @@ def cached_build(image, p, source, cache, key, python_checked=False):
     if cache is None or key is None:
         return build(image, p, source)
     if key in cache:
-        # Each runner processes one claim at a time. Dict order tracks last use.
+        # Dict order tracks the last use of each build.
         exe = cache.pop(key)
         cache[key] = exe
         return dict(exe, params=source.get("params", {}))
@@ -234,12 +234,27 @@ def evaluate(
     resume=None,
     save=None,
     python_checked=False,
+    *,
+    inline_python=False,
 ):
     try:
-        exe = cached_build(image, p, source, cache, cache_key, python_checked)
+        # On a cold, single-shot Python point the trusted guest can check
+        # syntax before starting the contestant timer in the same container.
+        cold = (inline_python and not python_checked and source["language"] == "python"
+                and p["type"] == "standard" and p.get("steps", 1) == p.get("repeat", 1) == 1
+                and cache is not None and cache_key is not None and cache_key not in cache)
+        exe = cached_build(image, p, source, cache, cache_key, python_checked or cold)
+        if cold:
+            exe["checkSyntax"] = True
         if p["type"] == "benchmark":
             once(image, exe, p, test)
         runs = [once(image, exe, p, test, resume, save) for _ in range(p.get("repeat", 1))]
+        if cold and not cache:
+            # Only a successful guest run is evidence. Never retain runtime parameters.
+            exe.pop("checkSyntax")
+            resident = dict(exe, params={})
+            if cache_size(cache_key, resident) <= CACHE_BYTES:
+                cache[cache_key] = resident
         times = sorted(s["ms"] for s, _, _ in runs)
         score = statistics.mean(r[1] for r in runs)
         metrics = {k: statistics.mean(r[2][k] for r in runs) for k in runs[0][2]}

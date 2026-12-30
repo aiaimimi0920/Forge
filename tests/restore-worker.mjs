@@ -1,9 +1,7 @@
-// Pipe protocol from tests.test_managed; the Worker runs in-process, not on a listening URL.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
-import { createInterface } from 'node:readline';
 import { getPlatformProxy } from 'wrangler';
 import worker from '../server/index.js';
 
@@ -47,17 +45,60 @@ try {
     assert(JSON.stringify(await snapshots(STORE)) === JSON.stringify(entries), 'object archive mismatch');
   }
 
-  for await (const line of createInterface({ input: process.stdin })) {
-    const [url, headers, body, revision] = JSON.parse(line);
-    assert.equal(new URL(url).origin, 'https://forge.offline.invalid');
-    const req = new Request(url, { method: body ? 'POST' : 'GET', headers, body: body || undefined });
-    const res = await worker.fetch(req, {
-      DB,
-      STORE,
-      FORGE_ADMIN_KEY: 'a'.repeat(64),
-      FORGE_REVISION: revision,
+  const path = resolve(root, 'receipt.json');
+  const env = { DB, STORE, FORGE_ADMIN_KEY: 'a'.repeat(64) };
+  async function call(op, data, status = 200) {
+    const res = await worker.fetch(
+      new Request('https://forge.offline.invalid/api/' + op, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer ' + env.FORGE_ADMIN_KEY, 'Content-Type': 'application/json' },
+        body: JSON.stringify(data),
+      }),
+      env,
+    );
+    assert.equal(res.status, status, op);
+    return res.json();
+  }
+  if (phase === 'seed') {
+    const project = (await call('project', { name: 'restore', language: 'python' })).id;
+    const draft = await call('draft', {
+      project,
+      problem: {
+        title: 'Double',
+        code: 'F002',
+        statement: 'Double',
+        type: 'standard',
+        cases: [{ tier: 'official', input: '3', expected: '6' }],
+      },
     });
-    console.log(JSON.stringify([res.status, await res.json()]));
+    const version = await call('publish', { id: draft.id, rev: draft.rev });
+    const arena = (await call('arena', { title: 'fixture', version: version.id })).id;
+    const job = await call('submit', { arena, language: 'python', files: { 'main.py': 'print(6)' } });
+    const { store } = await import('../server/db.js');
+    const db = store(env);
+    const { unit, simulate } = await import('./orch-fixture.js');
+    const n = await unit(db, project, 'Test'),
+      t = await simulate(db, n, 'claim', { environment: 'fixture', profiles: ['standard'] });
+    assert.equal(t.job, job.id);
+    await simulate(db, n, 'result', {
+      job: t.job,
+      index: t.index,
+      token: t.token,
+      report: { status: 'ok', score: 1, cpu: 1, memory: 1, p95: 1, p99: 1, ms: 1 },
+    });
+    const requests = [
+      ['edit', { id: draft.id }],
+      ['job', { id: job.id }],
+      ['board', { id: arena }],
+      ['source', { id: job.id }],
+    ];
+    const proof = [];
+    for (const [op, input] of requests) proof.push([op, input, await call(op, input)]);
+    await writeFile(path, JSON.stringify(proof), { flag: 'wx', mode: 0o600 });
+  } else {
+    const proof = JSON.parse(await readFile(path, 'utf8'));
+    if (phase === 'missing') await call('edit', proof[0][1], 503);
+    else for (const [op, input, result] of proof) assert.deepEqual(await call(op, input), result);
   }
   if (phase === 'seed') {
     const entries = await snapshots(STORE);

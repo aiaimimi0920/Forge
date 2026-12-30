@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { setup } from './database.js';
-import { runner } from '../server/scheduler.js';
+import { simulate, unit } from './orch-fixture.js';
 
 const idOf = (letter) => `00000000-0000-4000-8000-00000000000${letter}`;
 
@@ -11,7 +11,6 @@ async function pool(t, size = 2) {
   t.mock.method(Date, 'now', () => now);
   const environment = 'a'.repeat(64);
   const spec = {
-    role: 'runner',
     trusted: true,
     location: 'local',
     profiles: ['standard'],
@@ -19,7 +18,7 @@ async function pool(t, size = 2) {
     languages: ['python'],
     memoryMB: 512,
   };
-  const nodes = [0, 1, 2].map(() => db.create('identity', 'contest', spec));
+  const nodes = [0, 1, 2].map(() => db.create('fixtureUnit', 'contest', spec));
   const version = db.create('version', 'contest', { hash: 'square' });
   const multi = db.create('version', 'contest', { hash: 'pair' });
   const point = { tier: 'official', input: '1', expected: '1', weight: 1 };
@@ -53,9 +52,9 @@ async function pool(t, size = 2) {
       idOf(id),
     );
   await db.save(...nodes, version, multi, job('a'));
-  const identity = (i) => db.get('identity', nodes[i].id);
+  const identity = (i) => db.get('fixtureUnit', nodes[i].id);
   const claim = async (i, hint = '300:400', env = environment, pressure) =>
-    runner(
+    simulate(
       db,
       await identity(i),
       'claim',
@@ -66,7 +65,7 @@ async function pool(t, size = 2) {
       pressure,
     );
   const finish = async (i, { job, index, token }, diagnostic) =>
-    runner(db, await identity(i), 'result', {
+    simulate(db, await identity(i), 'result', {
       job,
       index,
       token,
@@ -127,7 +126,7 @@ test('pressure yields only the second cold point and never renews the 2 s window
   assert.deepEqual((await get('b')).attempts, { 0: 1, 1: 1 });
 });
 
-test('a new entrant can claim the pressured slot while the fast runner finishes', async (t) => {
+test('a new entrant can claim the pressured slot while the fast unitId finishes', async (t) => {
   const { slow, get, db, job, finish, first, claim } = await doubleBuild(t);
   const before = await get('b');
   assert.equal(await slow(), null);
@@ -167,7 +166,7 @@ test('no busy build relief on weak evidence, other environments, retries or long
   }
 });
 
-test('an unrelated busy fast runner cannot stand in for the first point', async (t) => {
+test('an unrelated busy fast unitId cannot stand in for the first point', async (t) => {
   const { db, job, claim, finish } = await pool(t);
   await finish(0, await claim(0));
   await db.save(job('b'));
@@ -259,7 +258,7 @@ test('a multi-point tail can wait once for its only active peer after clean matc
   }
 });
 
-test('the last sibling waits once for the runner finishing its previous turn', async (t) => {
+test('the last sibling waits once for the unitId finishing its previous turn', async (t) => {
   for (const arrives of [true, false]) {
     const { db, job, claim, get, finish, tick } = await pool(t);
     await db.save(job('b'));
@@ -291,7 +290,7 @@ test('the last sibling waits once for the runner finishing its previous turn', a
   }
 });
 
-test('a busy runner never delays an unrelated or unproven final submission', async (t) => {
+test('a busy unitId never delays an unrelated or unproven final submission', async (t) => {
   for (const reason of [
     'early',
     'late',
@@ -418,14 +417,14 @@ test('busy-peer relief never waits past 2 s or relies on weak evidence', async (
     if (reason === 'pinned' || reason === 'long') {
       const j = await get(reason === 'long' ? 'b' : 'a');
       if (reason === 'long') j.requirements.timeMs = 3001;
-      else j.requirements.node = j.leases[0].runner;
+      else j.requirements.node = j.leases[0].unitId;
       await db.save(j);
     }
     assert.equal((await claim(0, '8000'))?.job, idOf('a'), reason);
   }
 });
 
-test('relief follows the failed point, not the host or repeated failure on the same runner', async (t) => {
+test('relief follows the failed point, not the host or repeated failure on the same unitId', async (t) => {
   const { claim, get, db, job, tick, finish } = await stalled(t);
   const pending = await get('a');
   await db.save(job('c'));
@@ -463,7 +462,7 @@ async function lastChance(t, reason) {
   return { ...fixture, busy };
 }
 
-test('two failed runners leave the last attempt to a finishing third runner', async (t) => {
+test('two failed runners leave the last attempt to a finishing third unitId', async (t) => {
   const { claim, finish, busy, tick, get } = await lastChance(t);
   const before = await get('a');
   for (const delay of [0, 500, 1499]) {
@@ -489,10 +488,10 @@ test('two failed runners leave the last attempt to a finishing third runner', as
   assert.equal((await get('a')).state, 'done');
 });
 
-test('the second failed runner also yields when the first one is paused', async (t) => {
+test('the second failed unitId also yields when the first one is paused', async (t) => {
   const { db, get, claim, tick } = await lastChance(t);
   const before = await get('a');
-  const first = await db.get('identity', before.leases[0].firstInfra);
+  const first = await db.get('fixtureUnit', before.leases[0].firstInfra);
   await db.save({ ...first, paused: true });
   assert.equal((await claim(1))?.job, undefined);
   assert.deepEqual(await get('a'), before);
@@ -500,7 +499,7 @@ test('the second failed runner also yields when the first one is paused', async 
   assert.equal((await claim(1))?.job, idOf('a'));
 });
 
-test('no last-attempt delay after 2 s, other faults or weak third-runner evidence', async (t) => {
+test('no last-attempt delay after 2 s, other faults or weak third-unitId evidence', async (t) => {
   for (const reason of ['limit', 'other', 'slow', 'io', 'stale']) {
     const { claim, tick, get } = await lastChance(t, reason);
     if (reason === 'limit') tick(2000);
@@ -509,7 +508,7 @@ test('no last-attempt delay after 2 s, other faults or weak third-runner evidenc
   }
 });
 
-test('a busy first failed runner is not a fresh alternative for the second', async (t) => {
+test('a busy first failed unitId is not a fresh alternative for the second', async (t) => {
   const { db, job, claim, finish, tick } = await pool(t);
   await finish(0, await claim(0), timeout);
   const second = await claim(1);

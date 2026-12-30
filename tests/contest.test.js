@@ -1,67 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { arenaApi, enqueue } from '../server/arena.js';
-import { runner } from '../server/scheduler.js';
-import { setup } from './database.js';
+import { simulate, publish } from './orch-fixture.js';
+import { admin, payload, report, fixture, ticket, warmWave } from './contest-fixture.js';
 import { executionView } from '../web/execution.js';
-
-const admin = { role: 'admin', id: 'admin' };
-const payload = { language: 'python', files: { 'main.py': 'print(int(input())**2)' } };
-const report = { status: 'ok', score: 1, ms: 2, memory: 0, cpu: 1, p95: 2, p99: 2 };
-async function fixture(t, limit = 10, points = 3) {
-  let now = Date.now();
-  t.mock.method(Date, 'now', () => now);
-  const { db, env } = setup(t);
-  const blobs = new Map();
-  env.STORE = { put: (k, v) => blobs.set(k, v), get: (k) => ({ text: () => blobs.get(k) }) };
-  const api = (op, data) => arenaApi(db, admin, op, data);
-  const { id: project } = await api('project', { name: 'Race', language: 'python' });
-  const grant = (role, i) => api('access', { project, role, name: `${role}-${i}`, trusted: true });
-  const users = await Promise.all(Array.from({ length: 12 }, (_, i) => grant('member', i)));
-  const nodes = await Promise.all([0, 1, 2].map((i) => grant('runner', i)));
-  const d = await api('draft', {
-    project,
-    problem: {
-      title: 'Square',
-      code: 'Square',
-      type: 'standard',
-      statement: 'Square an integer.',
-      languages: ['python', 'cpp'],
-      cases: [1, 2, 3]
-        .slice(0, points)
-        .map((n) => ({ tier: 'official', input: String(n), expected: String(n * n) })),
-    },
-  });
-  const v = await api('publish', { id: d.id, rev: d.rev });
-  const { id: arena } = await api('arena', { version: v.id, title: 'Race', limit });
-  const submit = (i, task) => enqueue(db, users[i], { ...payload, arena }, task);
-  const call = async (i, op, data, startup, pressure, warm) =>
-    runner(db, await db.get('identity', nodes[i].id), op, data, true, false, startup, pressure, warm);
-  const claim = (i, startup, pressure, warm) =>
-    call(i, 'claim', { environment: 'fixture', profiles: ['standard'] }, startup, pressure, warm);
-  const finish = (i, { job, index, token }) => call(i, 'result', { job, index, token, report });
-  return { db, env, api, users, project, arena, submit, call, claim, finish, tick: (ms = 1) => (now += ms) };
-}
-
-const ticket = ({ job, index, token }) => ({ job, index, token });
-
-async function warmWave(t, count = 2) {
-  const f = await fixture(t);
-  const ids = [];
-  for (let i = 0; i < count; i++) {
-    const files = { 'main.cpp': `int main(){return ${i};}` };
-    ids.push((await enqueue(f.db, f.users[i], { arena: f.arena, language: 'cpp', files })).id);
-    f.tick();
-  }
-  const first = [];
-  for (let i = 0; i < count; i++) {
-    first.push(await f.claim(i));
-    f.tick();
-  }
-  for (const [i, task] of first.entries()) await f.finish(i, task);
-  const warm = (i, header = ids[i]) => f.claim(i, undefined, undefined, header);
-  return { ...f, ids, warm };
-}
 
 test('reversed polls reuse three warm builds without waiting or reusing a slot', async (t) => {
   const { warm, ids, db, project } = await warmWave(t, 3);
@@ -69,7 +11,8 @@ test('reversed polls reuse three warm builds without waiting or reusing a slot',
     const task = await warm(i, `${crypto.randomUUID()}:${ids[i]}`);
     assert.deepEqual([task.job, task.index], [ids[i], 1]);
   }
-  const nodes = (await db.list('identity', project)).filter((n) => n.role === 'runner');
+  const nodes = await db.list('fixtureUnit', project);
+  assert.equal(nodes.length, 3);
   for (const id of ids) assert.ok(!JSON.stringify(nodes).includes(id));
 });
 
@@ -77,7 +20,7 @@ test('warm hints never jump stale turns, a retry, an unhealthy peer or a newer r
   for (const reason of ['old', 'infra', 'pressure', 'ahead', 'invalid', 'other', 'self', 'environment']) {
     const { ids, db, claim, call, warm, finish, tick } = await warmWave(t);
     if (reason === 'old' || reason === 'pressure') {
-      const node = await db.get('identity', (await db.get('job', ids[0])).parts[0].runner);
+      const node = await db.get('fixtureUnit', (await db.get('job', ids[0])).parts[0].unitId);
       if (reason === 'old') node.seen = tick(30000);
       else node.inventory.pressure = 'cpu';
       await db.save(node);
@@ -92,7 +35,7 @@ test('warm hints never jump stale turns, a retry, an unhealthy peer or a newer r
     if (reason === 'ahead') await finish(1, await warm(1));
     if (reason === 'self') {
       const j = await db.get('job', ids[1]);
-      j.parts[0].runner = (await db.get('job', ids[0])).parts[0].runner;
+      j.parts[0].unitId = (await db.get('job', ids[0])).parts[0].unitId;
       await db.save(j);
     }
     const hint = reason === 'invalid' ? `${ids[1]}:bad` : reason === 'other' ? crypto.randomUUID() : ids[1];
@@ -108,7 +51,7 @@ test('warmth cannot bypass an entrant, a busy former peer or local short-lease s
   for (const reason of ['same', 'busy', 'cloud', 'legacy', 'recovering', 'slow', 'oversized']) {
     const { ids, db, tick } = await warmWave(t);
     const [first, second] = await Promise.all(ids.map((id) => db.get('job', id)));
-    const node = await db.get('identity', second.parts[0].runner);
+    const node = await db.get('fixtureUnit', second.parts[0].unitId);
     if (reason === 'same') {
       second.owner = first.owner;
       await db.save(second);
@@ -117,7 +60,7 @@ test('warmth cannot bypass an entrant, a busy former peer or local short-lease s
       const extra = db.create('job', first.scope, {
         state: 'running',
         owner: 'other',
-        leases: { 0: { runner: first.parts[0].runner, until: tick() + 45000 } },
+        leases: { 0: { unitId: first.parts[0].unitId, until: tick() + 45000 } },
         requirements: first.requirements,
         language: first.language,
         parts: {},
@@ -127,7 +70,7 @@ test('warmth cannot bypass an entrant, a busy former peer or local short-lease s
     }
     if (reason === 'cloud') node.location = 'cloud';
     const hint = reason === 'oversized' ? Array(5).fill(second.id).join(':') : second.id;
-    const task = await runner(
+    const task = await simulate(
       db,
       node,
       'claim',
@@ -149,7 +92,7 @@ test('pressure yields only to enough healthy peers and never reserves a lease', 
   const { id } = await submit(0);
   for (const reason of ['cpu', 'io', 'memory']) assert.equal(await claim(0, undefined, reason), null);
   assert.deepEqual((await db.get('job', id)).attempts, {});
-  // A pressured peer isn't spare capacity for a slow-starting runner either.
+  // A pressured peer isn't spare capacity for a slow-starting unitId either.
   const first = await claim(1, '4000:4000');
   assert.equal(first.job, id);
   assert.equal(await claim(0, undefined, 'cpu'), null);
@@ -168,8 +111,8 @@ test('pressure yields only to enough healthy peers and never reserves a lease', 
 test('pressure is a local short-lease enum; invalid, missing and legacy claims clear it', async (t) => {
   const { db, claim, project, submit } = await fixture(t, 10, 1);
   await claim(0, undefined, 'cpu');
-  const [row] = (await db.list('identity', project)).filter((n) => n.name === 'runner-0');
-  const current = () => db.get('identity', row.id);
+  const [row] = (await db.list('fixtureUnit', project)).filter((n) => n.name === 'unitId-0');
+  const current = () => db.get('fixtureUnit', row.id);
   assert.equal(row.inventory.pressure, 'cpu');
   await claim(0, undefined, 'cpu');
   assert.equal((await current()).rev, row.rev);
@@ -179,7 +122,7 @@ test('pressure is a local short-lease enum; invalid, missing and legacy claims c
     assert.equal((await current()).inventory.pressure, undefined);
   }
   const hello = { environment: 'fixture', profiles: ['standard'] };
-  await runner(db, await current(), 'claim', hello, false, false, undefined, 'memory');
+  await simulate(db, await current(), 'claim', hello, false, false, undefined, 'memory');
   assert.equal((await current()).inventory.pressure, undefined);
   await claim(1, undefined, 'io');
   await claim(2, undefined, 'memory');
@@ -187,7 +130,7 @@ test('pressure is a local short-lease enum; invalid, missing and legacy claims c
   assert.equal((await claim(0, undefined, 'cpu')).job, id);
 });
 
-test('a slow runner yields two points only when both fit; no leases or attempts are reserved', async (t) => {
+test('a slow unitId yields two points only when both fit; no leases or attempts are reserved', async (t) => {
   const { db, submit, claim, finish } = await fixture(t, 10, 2);
   await claim(1);
   await claim(2);
@@ -239,7 +182,7 @@ test('dispatch distinguishes pending infra, actual retries, and repeated same-no
   const initial = await view();
   const [n] = initial.nodes;
   assert.equal(n.active, 1);
-  assert.equal(n.name, 'runner-0');
+  assert.equal(n.name, 'unitId-0');
   assert.ok(!JSON.stringify(initial).includes(task.token));
   for (let attempt = 0; attempt < 2; attempt++) {
     const diagnostic = 'sandbox startup deadline exceeded' + (attempt ? ' private' : '');
@@ -267,7 +210,7 @@ test('dispatch distinguishes pending infra, actual retries, and repeated same-no
   assert.match(executionView({ dispatch: final }), /原节点重试 · 2 次/);
   const own = await arenaApi(db, users[0], 'job', poll);
   assert.deepEqual(own.execution, { nodes: 1, mixedEnvironments: true });
-  assert.doesNotMatch(JSON.stringify(own), /runner-0|different|dispatch|handoffs|startupTimeouts/);
+  assert.doesNotMatch(JSON.stringify(own), /unitId-0|different|dispatch|handoffs|startupTimeouts/);
   assert.equal((await api('job', { id })).dispatch, undefined);
   const ws = await arenaApi(db, users[0], 'workspace', { project });
   assert.deepEqual(ws.jobs[0].execution, own.execution);
@@ -305,12 +248,13 @@ test('development details keep diagnostics but reserve node identity and environ
   for (const poll of [true, false]) {
     const owner = await arenaApi(db, users[0], 'job', { id, poll });
     const admin = await api('job', { id, poll });
-    const { runner, environment, ...visible } = admin.details[0];
-    assert.ok(runner);
+    const { unitId, environment, orchTask, ...visible } = admin.details[0];
+    assert.equal(orchTask, 'task_test');
+    assert.ok(unitId);
     assert.equal(environment, 'fixture');
     assert.equal(visible.diagnostic, 'actual: 3');
     assert.deepEqual(owner.details, [visible]);
-    assert.ok(!JSON.stringify(owner).includes(runner));
+    assert.ok(!JSON.stringify(owner).includes(unitId));
   }
 });
 
@@ -321,10 +265,11 @@ test('legacy results can identify accepted nodes without inventing lost owners o
   const job = await db.get('job', id);
   delete job.execution;
   job.attempts[0] = 2;
-  job.parts[0].runner = crypto.randomUUID();
-  const node = await db.get('identity', job.parts[1].runner);
+  job.parts[0].unitId = crypto.randomUUID();
+  const node = await db.get('fixtureUnit', job.parts[1].unitId);
   node.name = '<img src=x>';
   await db.save(job, node);
+  await publish(db, node.scope);
   const result = await api('job', { id, poll: true, limit: 1 });
   assert.equal(result.details.length, 1);
   assert.equal(result.progress.retries, 1);
@@ -374,7 +319,7 @@ test('poll reports only live leases and actual retries, not expired or infra mar
   const { db, users, submit, call, claim, finish, tick } = await fixture(t);
   const { id } = await submit(0);
   const view = async () => (await arenaApi(db, users[0], 'job', { id, poll: true })).progress;
-  assert.deepEqual(await view(), { inFlight: 0, retries: 0, waiting: 'offline' });
+  assert.deepEqual(await view(), { inFlight: 0, retries: 0, waiting: 'unavailable' });
   const lost = await claim(0);
   const other = await claim(1);
   tick(25000);

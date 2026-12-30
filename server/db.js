@@ -14,7 +14,10 @@ export async function digest(text) {
   return [...new Uint8Array(bytes)].map((x) => x.toString(16).padStart(2, '0')).join('');
 }
 export function store(env) {
-  let actor, operation;
+  let actor, operation, binding;
+  const fenceBinding = (project, rev) => {
+    binding = { project, rev };
+  };
   const audit = (u, op) => {
     actor = u.id;
     operation = op;
@@ -98,10 +101,10 @@ export function store(env) {
     );
     return commit(task ? [job, task] : [job], reserve);
   }
-  // Serialize starts across shared projects without invalidating a concurrent runner poll.
+  // Fence the Orch catalog revision and serialize experiments pinned to the same unit.
   function saveExperiment(run, node, task) {
     const guard = sql(
-      `UPDATE records SET rev=rev WHERE kind='identity' AND id=? AND rev=? AND NOT EXISTS (
+      `UPDATE records SET rev=rev WHERE kind='orch' AND scope=? AND rev=? AND NOT EXISTS (
          SELECT 1 FROM records WHERE kind='experiment' AND json_extract(data,'$.state') IN ('queued','running')
            AND (json_extract(data,'$.requirements.node')=? OR
              (json_extract(data,'$.base')=? AND json_extract(data,'$.candidate')=?))
@@ -109,7 +112,7 @@ export function store(env) {
          SELECT 1 FROM records WHERE kind='arena' AND id=? AND scope=? AND NOT coalesce(json_extract(data,'$.frozen'),0)
            AND json_extract(data,'$.version')=? AND ? < ?
        ))`,
-      node.id,
+      run.scope,
       node.rev,
       node.id,
       run.base,
@@ -128,6 +131,15 @@ export function store(env) {
     const batch = [];
     const guarded = (statement) =>
       batch.push(statement, sql('INSERT INTO guard VALUES(changes())'), sql('DELETE FROM guard'));
+    if (binding)
+      batch.push(
+        sql(
+          "INSERT INTO guard SELECT EXISTS(SELECT 1 FROM records WHERE kind='orch-binding' AND id=? AND rev=?)",
+          'orch-binding:' + binding.project,
+          binding.rev,
+        ),
+        sql('DELETE FROM guard'),
+      );
     if (reserve) guarded(reserve);
     for (const row of rows) {
       const data = encode(row);
@@ -146,7 +158,7 @@ export function store(env) {
       else guarded(sql('UPDATE records SET data=?,rev=rev+1 WHERE id=? AND rev=?', data, row.id, row.rev));
     }
     if (after) batch.push(after);
-    if (actor && !['heartbeat', 'claim'].includes(operation)) {
+    if (actor) {
       const row = rows[0];
       batch.push(
         sql(
@@ -209,5 +221,6 @@ export function store(env) {
     decode,
     trials,
     audit,
+    fenceBinding,
   };
 }

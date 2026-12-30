@@ -3,7 +3,7 @@ import subprocess
 import unittest
 from unittest.mock import patch
 
-from runner import verify
+from evaluator import verify
 
 
 class Verify(unittest.TestCase):

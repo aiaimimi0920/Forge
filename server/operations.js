@@ -14,6 +14,7 @@ export async function throttle(db, req, op, sessionLookup) {
     'proposal',
     'access',
     'rotate',
+    'orch-binding',
   ].includes(op);
   const principal = await digest(JSON.stringify([ip, isAuth ? 'auth' : isHeavy ? 'write' : 'api']));
   const window = Math.floor(Date.now() / 60000);
@@ -24,7 +25,7 @@ export async function throttle(db, req, op, sessionLookup) {
     window,
     limit,
   );
-  // Only the bounded session lookup may accompany the counter. Never run a
+  // Only a bounded principal lookup may accompany the counter. Never run a
   // business operation or consume its result before the quota check succeeds.
   const [counter, session] = sessionLookup ? await db.batch([quota, sessionLookup]) : [await quota.all()];
   ensure(counter.results.length, '请求过于频繁，请稍后再试', 429);

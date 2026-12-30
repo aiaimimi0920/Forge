@@ -3,9 +3,8 @@ import { Fault, ensure, store } from './db.js';
 import { auth, failedCallback, loginFailurePage, resolve } from './auth.js';
 import { bindClient, configureAdmin, loginClient } from './naccount.js';
 import { arenaApi } from './arena.js';
-import { runner } from './scheduler.js';
+import { exchange, manageBinding } from './orch.js';
 import { research } from './research.js';
-import { cloud } from './cloud.js';
 import { throttle, operations } from './operations.js';
 async function payload(req) {
   ensure(req.headers.get('content-type')?.split(';')[0] === 'application/json', '需要 JSON', 415);
@@ -79,27 +78,16 @@ async function route(req, env) {
     await throttle(db, req, path);
     return new Response(null, { status: 404 });
   }
+  if (path === '/api/orch') {
+    return Response.json(await exchange(req, db, payload));
+  }
   const u = await resolve(req, env, db, path);
   if (path.startsWith('/auth/')) return auth(req, env, db, u);
   ensure(req.method === 'POST', '仅支持 POST', 405);
   const op = path.slice(5),
     data = await payload(req);
   db.audit(u, op);
-  if (['claim', 'heartbeat', 'checkpoint', 'result', 'calibrate'].includes(op))
-    return Response.json(
-      await runner(
-        db,
-        u,
-        op,
-        data,
-        req.headers.get('X-Forge-Lease') === 'short',
-        req.headers.get('X-Forge-Link') === 'recovering',
-        req.headers.get('X-Forge-Startup'),
-        req.headers.get('X-Forge-Pressure'),
-        req.headers.get('X-Forge-Warm'),
-      ),
-    );
-  ensure(u.role !== 'runner');
+  if (op === 'orch-binding') return Response.json(await manageBinding(req, db, u, data));
   if (op === 'naccount') return Response.json(await bindClient(req, env, db, u, data));
   if (op === 'naccountadmin') return Response.json(await configureAdmin(req, env, db, u, data));
   if (op === 'me')
@@ -113,12 +101,6 @@ async function route(req, env) {
         (u.role !== 'guest' && !req.headers.has('Authorization')) || !!(await loginClient(req, env, db)),
     });
   if (['audit', 'rotate'].includes(op)) return Response.json(await operations(db, u, op, data));
-  if (
-    ['pool', 'cloudstate', 'cloudnext', 'cloudack', 'cloudcontrol', 'cloudreconcile', 'cloudbill'].includes(
-      op,
-    )
-  )
-    return Response.json(await cloud(db, u, op, data));
   if (
     [
       'research',

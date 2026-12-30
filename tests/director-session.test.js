@@ -3,7 +3,7 @@ import test from 'node:test';
 import { setup } from './database.js';
 import { arenaApi } from '../server/arena.js';
 import { research } from '../server/research.js';
-import { runner } from '../server/scheduler.js';
+import { simulate, unit } from './orch-fixture.js';
 import { watchWindow } from '../server/research-watch.js';
 import { supervise } from '../tools/director-session.js';
 import { drive } from '../tools/director.js';
@@ -233,15 +233,17 @@ test('queue and idle clocks follow real claims, renewals, checkpoints and a retr
   await expect([], 59);
   f.advance(1);
   assert.match(await expect(['queue'], 60), /核对匹配的算力节点/);
-  const { id } = await f.api('access', { project: f.project, role: 'runner', name: 'Local', trusted: true });
-  const call = async (op, x) => runner(f.db, await f.db.get('identity', id), op, x);
+  const { id } = await unit(f.db, f.project, 'Local');
+  const call = async (op, x) => simulate(f.db, await f.db.get('fixtureUnit', id), op, x);
   const claim = () => call('claim', { environment: 'local', profiles: ['standard'], segmented: true });
   const first = await claim();
   const ticket = { job, index: first.index, token: first.token };
   await expect([], 0);
-  f.advance(70000);
-  await call('heartbeat', ticket);
-  f.advance(50000);
+  for (let i = 0; i < 3; i++) {
+    f.advance(30000);
+    await call('heartbeat', ticket);
+  }
+  f.advance(30000);
   assert.match(await expect(['quiet'], 120), /仍有有效租约/);
   await call('checkpoint', { ...ticket, step: 1, state: 'private', ms: 1, cpu: 1, memory: 1 });
   await expect([], 0);

@@ -3,11 +3,8 @@
 param(
     [Parameter(ParameterSetName='Open')][switch]$Check,
     [Parameter(ParameterSetName='Pin', Mandatory)][string]$PinOrigin,
-    [Parameter(ParameterSetName='Baseline', Mandatory)][switch]$Baseline,
-    [Parameter(ParameterSetName='Baseline', Mandatory)][Parameter(ParameterSetName='Verify', Mandatory)][string]$Project,
-    [Parameter(ParameterSetName='Verify', Mandatory)][string]$Proof,
     [Parameter(ParameterSetName='Provision', Mandatory)][string]$AdminConfig,
-    [Parameter(ParameterSetName='Baseline', Mandatory)][Parameter(ParameterSetName='Provision', Mandatory)][Parameter(ParameterSetName='Verify', Mandatory)][Parameter(ParameterSetName='Open')][string]$Revision
+    [Parameter(ParameterSetName='Provision', Mandatory)][Parameter(ParameterSetName='Open')][string]$Revision
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -40,9 +37,6 @@ if ($PSCmdlet.ParameterSetName -eq 'Pin') {
 $bytes = [Security.Cryptography.ProtectedData]::Unprotect([IO.File]::ReadAllBytes($binding), $entropy, $scope)
 $origin = $utf8.GetString($bytes)
 if ($origin -cne $production) { throw 'Invalid site binding.' }
-$verify = $PSCmdlet.ParameterSetName -eq 'Verify'
-if (($verify -or $Baseline) -and $Project -cnotmatch '\A[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}\z') { throw 'Expected a project UUID.' }
-if ($verify -and $Proof -cnotmatch '\A[a-f0-9]{64}\z') { throw 'Expected a preservation proof.' }
 $web = @{
     MaximumRedirection = 0; TimeoutSec = 30; NoProxy = $true
     UserAgent = 'Forge-Desktop/0.1'; SkipHttpErrorCheck = $true
@@ -76,32 +70,3 @@ if ($PSCmdlet.ParameterSetName -eq 'Provision') {
     $reply.Content | ConvertFrom-Json | Select-Object rev,bound,active
     return
 }
-
-# Only the existing read-only verification harness receives the management
-# credential via private stdin. No browser or browser session is involved.
-$psi = [Diagnostics.ProcessStartInfo]::new((Get-Command python.exe -CommandType Application | Select-Object -First 1).Source)
-$psi.WorkingDirectory = Split-Path $PSScriptRoot -Parent
-$psi.UseShellExecute = $false
-$psi.RedirectStandardInput = $true
-$psi.RedirectStandardOutput = $true
-$psi.StandardInputEncoding = $utf8
-$psi.Environment.Clear()
-foreach ($name in @('PATH','PATHEXT','SystemRoot','WINDIR','SystemDrive','TEMP','TMP','USERPROFILE',
-    'LOCALAPPDATA','APPDATA','PROGRAMDATA','ProgramFiles','ProgramFiles(x86)','HOMEDRIVE','HOMEPATH','COMSPEC')) {
-    if ($value = [Environment]::GetEnvironmentVariable($name)) { $psi.Environment[$name] = $value }
-}
-$argv = @('-B','-m','tests.managed','--origin',$origin,'--sha',$Revision,'--project',$Project)
-if ($Baseline) { $argv += @('--action','baseline') }
-else { $argv += @('--action','verify','--proof',$Proof) }
-foreach ($arg in $argv) { $psi.ArgumentList.Add($arg) }
-$secret = ConvertTo-SecureString -String $cipher
-try {
-    $child = [Diagnostics.Process]::Start($psi)
-    try {
-        try { $child.StandardInput.WriteLine([Net.NetworkCredential]::new('', $secret).Password) } finally { $child.StandardInput.Close() }
-        $receipt = $child.StandardOutput.ReadToEnd()
-        $child.WaitForExit()
-        if ($child.ExitCode -ne 0) { throw 'Forge verification failed.' }
-        $receipt.TrimEnd()
-    } finally { $child.Dispose() }
-} finally { $secret.Dispose() }

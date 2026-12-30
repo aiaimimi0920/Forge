@@ -42,7 +42,10 @@ const c = {
   database: { name: 'forge-db', id: crypto.randomUUID() },
   bucket: { id: 'forge-bucket' },
 };
-const secrets = { FORGE_ADMIN_KEY: crypto.randomUUID(), CLOUDFLARE_API_TOKEN: crypto.randomUUID() };
+const secrets = {
+  FORGE_ADMIN_KEY: crypto.randomUUID(),
+  CLOUDFLARE_API_TOKEN: crypto.randomUUID(),
+};
 const revision = '1'.repeat(40),
   next = '2'.repeat(40);
 const db = '/d1/database/' + c.database.id,
@@ -205,6 +208,7 @@ const command = async (file, args, opt) => {
     assert.equal(cmd, 'deploy');
     assert.equal(op, '--secrets-file');
     assert.equal(JSON.parse(await files.readFile(sub, 'utf8')).FORGE_ADMIN_KEY, secrets.FORGE_ADMIN_KEY);
+    assert.deepEqual(Object.keys(JSON.parse(await files.readFile(sub, 'utf8'))), ['FORGE_ADMIN_KEY']);
     if (c.server.customOrigin) assert(domain);
     activeOrigin = settings.vars.FORGE_ORIGIN;
     live = settings.vars.FORGE_REVISION;

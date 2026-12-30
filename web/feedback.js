@@ -59,7 +59,7 @@ function metricRows(job, earlier, objectives) {
   });
 }
 
-// runner/judge.py compares Python str.split() tokens and saves at most 2,000
+// evaluator/judge.py compares Python str.split() tokens and saves at most 2,000
 // Unicode code points of actual output. Never infer a missing suffix from a preview.
 export function mismatch(expected, actual) {
   const clipped = [...actual].length >= 2000;

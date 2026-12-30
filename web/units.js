@@ -1,4 +1,4 @@
-import { bar, btn, esc, field, modal, short, table } from './ui.js';
+import { bar, btn, esc, short, table } from './ui.js';
 
 const status = { idle: '空闲', busy: '执行中', offline: '离线', paused: '已暂停', untrusted: '未授信' };
 
@@ -12,7 +12,7 @@ function activity({ lease, busy, pollSecondsAgo: age }, jobs) {
     return `<code>${title} #${esc(lease.index + 1)}</code><br><small>${warning}剩余 ${esc(remaining)} 秒</small>`;
   }
   if (busy) return '其他项目执行中';
-  if (age == null) return '尚未轮询';
+  if (age == null) return '暂无快照';
   const elapsed =
     age < 60 ? `${age} 秒` : age < 3600 ? `${Math.floor(age / 60)} 分钟` : `${Math.floor(age / 3600)} 小时`;
   return `${esc(elapsed)}前`;
@@ -37,13 +37,12 @@ function pressureInfo(n) {
   return resource ? `<br><small>${esc(resource)} 压力较高</small>` : '';
 }
 
-export function nodeTable(w, projects) {
-  const nodes = w.runners || [];
+export function nodeTable(w) {
+  const nodes = w.units || [];
   const jobs = new Set(w.jobs.map((j) => j.id));
-  const name = (id) => projects.find((p) => p.id === id)?.name || short(id);
   return (
     bar(
-      '算力节点 · ' +
+      'Orch 计算单元 · ' +
         ['busy', 'idle', 'offline', 'paused', 'untrusted']
           .map((key) => [key, nodes.filter((n) => n.status === key).length])
           .filter(([key, count]) => count || key === 'idle' || key === 'busy')
@@ -51,10 +50,8 @@ export function nodeTable(w, projects) {
           .join(' · '),
     ) +
     table(
-      ['节点', '状态', '当前租约 / 上次轮询', '通过 / 已评用例', '语言 / 内存上限', '共享范围', '调度'],
+      ['Orch 计算单元', '状态', '任务 / 快照', '通过 / 已评用例', '语言 / 内存上限', '位置', '单元 ID'],
       nodes.map((n) => {
-        const own = n.scope === w.project.id;
-        const shares = n.sharedProjects || [];
         return [
           esc(n.name),
           (status[n.status] || '未知') +
@@ -65,55 +62,11 @@ export function nodeTable(w, projects) {
           activity(n, jobs) + pressureInfo(n) + startupInfo(n),
           history(n.recent),
           esc(n.languages.join(' / ')) + '<br><small>' + esc(n.memoryMB) + ' MB</small>',
-          !own
-            ? '来自 ' + esc(name(n.scope))
-            : shares.length
-              ? shares.map((id) => esc(name(id))).join('、')
-              : '仅本项目',
-          own && n.location === 'local' && n.trusted ? btn('dispatch', '调度设置', n.id) : '—',
+          n.location === 'local' ? '本地' : '云端',
+          esc(n.id),
         ];
       }),
       '尚无算力节点',
-    ) +
-    '<small>节点上报资源压力，或近 2 分钟最近 3 次容器启动中至少 2 次达到 4 秒时，优先让其他空闲本地节点领取。两项均不计入成绩。</small><br>' +
-    '<small>统计本项目最近 20 次评测。平均用时从领取到回报，重派次数计入最终回报的节点。旧记录只计用例数。</small>'
-  );
-}
-
-export function configureNode(w, projects, id, mutate) {
-  const n = w.runners.find((node) => node.id === id);
-  const list = w.project.public ? [] : projects.filter((p) => !p.public && p.id !== w.project.id);
-  const modes = [
-    ['run', '正常领取'],
-    ['pause', '暂停新任务'],
-  ];
-  const shares = n.sharedProjects || [];
-  return modal(
-    '调度设置 · ' + n.name,
-    field('mode', '领取状态', null, n.paused ? modes.reverse() : modes) +
-      list
-        .map((p) => {
-          const options = [
-            ['deny', '不共享'],
-            ['allow', '允许领取'],
-          ];
-          return field(
-            p.id,
-            p.name + ' · ' + short(p.id),
-            null,
-            shares.includes(p.id) ? options.reverse() : options,
-          );
-        })
-        .join('') +
-      '<small>允许后，节点能读取该私有项目分派的源码和隐藏用例。停领不会中断当前任务。</small>',
-    (data) =>
-      mutate('dispatch', {
-        id,
-        project: n.scope,
-        revision: n.dispatchRev || 0,
-        paused: data.mode === 'pause',
-        sharedProjects: list.filter((p) => data[p.id] === 'allow').map((p) => p.id),
-      }),
-    '保存调度',
+    )
   );
 }

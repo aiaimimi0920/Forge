@@ -1,3 +1,4 @@
+import { unit, simulate } from './orch-fixture.js';
 // In-process transport only: real director/Worker protocol, synthetic model and Runner.
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -18,7 +19,7 @@ async function fixture(t, { lose, models = ['gpt-6.1-sol', model], ...overrides 
     assert(transport, 'unexpected fetch during setup');
     return transport(...args);
   });
-  const { env } = setup(t),
+  const { db, env } = setup(t),
     objects = new Map();
   env.FORGE_ADMIN_KEY = 'fixture-admin-'.repeat(4);
   env.STORE = {
@@ -40,9 +41,9 @@ async function fixture(t, { lose, models = ['gpt-6.1-sol', model], ...overrides 
   };
   const admin = client(env.FORGE_ADMIN_KEY);
   const project = (await admin('project', { name: 'director fixture', language: 'python' })).id;
-  const grant = (role, name = role) => admin('access', { project, role, name, trusted: role === 'runner' });
+  const grant = (role, name = role) => admin('access', { project, role, name });
   const director = await grant('director'),
-    runner = await grant('runner');
+    unitId = await unit(db, project, 'Local');
   const agents = [];
   for (const strategy of ['left', 'right']) {
     const { id } = await grant('agent', strategy);
@@ -128,14 +129,7 @@ async function fixture(t, { lose, models = ['gpt-6.1-sol', model], ...overrides 
       assert(init.body === undefined);
       return Response.json({ data: models.map((id) => ({ id })) });
     }
-    for (const value of [
-      ticket,
-      director.token,
-      runner.token,
-      env.FORGE_ADMIN_KEY,
-      'hidden-',
-      'fixture-gateway-key',
-    ]) {
+    for (const value of [ticket, director.token, env.FORGE_ADMIN_KEY, 'hidden-', 'fixture-gateway-key']) {
       assert(value && !init.body.includes(value), 'private field reached model');
     }
     const body = JSON.parse(init.body);
@@ -160,7 +154,7 @@ async function fixture(t, { lose, models = ['gpt-6.1-sol', model], ...overrides 
     });
   };
 
-  const node = client(runner.token);
+  const node = (op, x) => simulate(db, unitId, op, x);
   async function score(job, tier, value, status = 'ok') {
     const task = await node('claim', { environment: 'synthetic', profiles: ['standard'] });
     assert.equal(task.job, job);

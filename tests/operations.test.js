@@ -6,7 +6,7 @@ import { auth, resolve, memberships } from '../server/auth.js';
 import { throttle, operations } from '../server/operations.js';
 import { problem, contest } from '../server/schema.js';
 import worker from '../server/index.js';
-import { validCalibration, matchingProfile } from '../server/scheduler.js';
+import { validCalibration, matchingProfile } from '../server/evaluation.js';
 test('pin baseline to image, freshness, variation and drift limits', () => {
   const baseline = {
     workload: 'sum_squares_v2',

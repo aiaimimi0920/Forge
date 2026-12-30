@@ -1,7 +1,7 @@
 import unittest
 
 from examples.extra import CATALOG
-from runner.judge import Failure, verdict
+from evaluator.judge import Failure, verdict
 
 
 class Catalog(unittest.TestCase):

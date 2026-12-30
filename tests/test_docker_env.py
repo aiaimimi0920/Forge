@@ -8,9 +8,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from runner import sandbox
-from runner.__main__ import api, images
-from tests import crosshost
+from evaluator import sandbox
 
 LOCAL = {
     "PATH": "/usr/bin",
@@ -36,17 +34,6 @@ class DockerEnvironment(unittest.TestCase):
         self.parent["FORGE_IMAGES"] = '{"standard":"fixture:1"}'
         self.enterContext(patch.object(os, "environ", self.parent.copy()))
 
-    def test_explicit_production_endpoint(self):
-        os.environ["FORGE_URL"] = "production"
-        with patch("runner.__main__.build_opener") as build:
-            send = build.return_value.open
-            send.side_effect = TimeoutError()
-            with self.assertRaises(TimeoutError):
-                api("claim", {})
-            self.assertEqual(
-                send.call_args.args[0].full_url, "https://forge.aiaimimi.com/api/claim"
-            )
-
     def test_run_and_cleanup_share_only_local_settings(self):
         with (
             patch.object(subprocess, "Popen") as launch,
@@ -67,33 +54,6 @@ class DockerEnvironment(unittest.TestCase):
             self.assertEqual(call.kwargs["env"], LOCAL)
             self.assertNotIn("fixture-secret", str(call.args))
 
-    def test_inspect_and_peer_probes_are_bounded_and_filtered(self):
-        with patch.object(subprocess, "check_output", return_value="fixture-id\n") as probe:
-            self.assertEqual(images(), {"standard": "fixture-id"})
-            self.assertEqual(probe.call_args.args[0][-1], "fixture:1")
-            self.assertEqual(crosshost.probe("info"), "fixture-id")
-        self.assertEqual(probe.call_count, 2)
-        for call in probe.call_args_list:
-            self.assertEqual(call.kwargs["env"], LOCAL)
-            self.assertEqual(call.kwargs["timeout"], 10)
-            self.assertEqual(call.kwargs["stdin"], subprocess.DEVNULL)
-            self.assertEqual(call.kwargs["stderr"], subprocess.PIPE)
-            self.assertNotIn("fixture-secret", str(call.args))
-        self.assertEqual(os.environ, self.parent)
-
-    def test_ssh_bootstrap_includes_the_same_filter_before_runner_import(self):
-        args = SimpleNamespace(ssh="fixture", expect_hostname="peer")
-        with (
-            patch.object(subprocess, "check_output", return_value="fixture-id"),
-            patch.object(crosshost.socket, "gethostname", return_value="local"),
-            patch.object(subprocess, "Popen", side_effect=OSError) as launch,
-            self.assertRaises(OSError),
-        ):
-            crosshost.ssh_takeover(args, None)
-        launcher = shlex.split(launch.call_args.args[0][-1])[-1]
-        self.assertIn(inspect.getsource(sandbox.docker_env), launcher)
-        self.assertNotIn("fixture-secret", launcher)
-
     def test_local_pipe_supported_and_unsafe_host_rejected_without_disclosure(self):
         pipe = "npipe:////./pipe/dockerDesktopLinuxEngine"
         os.environ["DOCKER_HOST"] = pipe
@@ -107,7 +67,7 @@ class DockerEnvironment(unittest.TestCase):
             ):
                 os.environ["DOCKER_HOST"] = host
                 with self.assertRaises(ValueError) as failure:
-                    images()
+                    sandbox.docker_env()
                 self.assertNotIn(host, str(failure.exception))
                 self.assertNotIn("fixture-secret", str(failure.exception))
             probe.assert_not_called()

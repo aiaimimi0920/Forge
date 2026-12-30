@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { arenaApi } from '../server/arena.js';
 import { research } from '../server/research.js';
-import { runner } from '../server/scheduler.js';
+import { simulate, unit } from './orch-fixture.js';
 import { screenReport } from '../web/research.js';
 import { setup } from './database.js';
 
@@ -14,11 +14,11 @@ async function fixture(t, sharing = 'private') {
   env.STORE = { put: (k, v) => objects.set(k, v), get: (k) => ({ text: () => objects.get(k) }) };
   const api = (op, x, user = admin) => arenaApi(db, user, op, x);
   const { id: project } = await api('project', { name: 'Screening', language: 'python' });
-  const grant = (role, name = role) => api('access', { project, name, role, trusted: true });
+  const grant = (role, name = role) => api('access', { project, name, role });
   const member = await grant('member'),
     director = await grant('director');
-  const { id: node } = await grant('runner', 'Pinned'),
-    { id: other } = await grant('runner', 'Other');
+  const { id: node } = await unit(db, project, 'Pinned'),
+    { id: other } = await unit(db, project, 'Other');
   const draft = await api('draft', {
     project,
     problem: {
@@ -31,7 +31,7 @@ async function fixture(t, sharing = 'private') {
   });
   const { id: version } = await api('publish', { id: draft.id, rev: draft.rev });
   const { id: arena } = await api('arena', { version, title: 'Trial', limit: 20, sharing });
-  const call = async (id, op, data) => runner(db, await db.get('identity', id), op, data, true);
+  const call = async (id, op, data) => simulate(db, await db.get('fixtureUnit', id), op, data, true);
   const claim = (id = node, environment = 'fixed') =>
     call(id, 'claim', { profiles: ['standard'], environment });
   const finish = ({ job, index, token }, ms, patch = {}, id = node) =>
@@ -388,7 +388,7 @@ test('incomparable slower initial result still gets a pair, never on a substitut
   now += 60000;
   assert.deepEqual(await alerts(), ['queue']);
   const waitingPair = await control('researchstatus');
-  assert.equal(waitingPair.pair.progress.waiting, 'offline');
+  assert.equal(waitingPair.pair.progress.waiting, 'unavailable');
   assert.deepEqual(waitingPair.alerts, ['queue']);
   await completePair(98);
   assert.deepEqual(await alerts(), []);

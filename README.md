@@ -4,7 +4,7 @@
 
 [题目与接口](docs/CONTRACT.md) · [研发与部署](docs/OPERATIONS.md) · [NAccount 接入](docs/OPERATIONS.md#naccount-接入) · [验收记录与缺口](docs/ACCEPTANCE.md)
 
-正式站点：[forge.aiaimimi.com](https://forge.aiaimimi.com)。Runner、CLI 和 MCP 显式设置 `FORGE_URL=production` 时使用此 HTTPS 原点，未设置仍指向本机，避免误将测试数据发往生产。平台仍为开发版。
+正式站点：[forge.aiaimimi.com](https://forge.aiaimimi.com)。CLI 和 MCP 显式设置 `FORGE_URL=production` 时使用此 HTTPS 原点，未设置仍指向本机，避免误将测试数据发往生产。平台仍为开发版。
 
 ## 本机试用
 
@@ -21,33 +21,26 @@ npm run dev
 
 `tools/init.js` 仅首次运行，不覆盖已有 `.dev.vars`。升级前先备份，运行 `npm run db` 应用待处理迁移，不重建数据库。默认 [本机工作台](http://127.0.0.1:8791) 仅提供访客页面与本地 API；未配置 NAccount 时登录禁用。真人开发联调需单独登记 HTTPS 站点和客户端，不复用生产回调，不对局域网开放 Wrangler 端口。
 
-### 直接体验八题
+### 通过 Orch 实际评测
 
-先确认已在本机准备可信镜像 `rust:1.98.0-bookworm`，包含 `python3`、`g++`、`rustc`；Runner 使用 `--pull=never`。另开本机终端，运行：
-
-```powershell
-docker image inspect rust:1.98.0-bookworm --format '{{.Id}}'
-npm run e2e
-```
-
-测试通过正常接口建私有项目，生成八份题目、审核发布、开赛、提交改进解、隔离实评、核对榜单，并对 F002 另做终测、泛化、归档和导出。测试不向生产写入，也不会常驻 Runner；结束时撤销本次测试授权，保留项目和成绩。每次运行都会建新项目。随后可运行 `node tests/browser.js`，用本机 Chrome、离线签名身份和演示项目的内存副本检查七个工作区。
+按 [Orch 接入与验收](docs/ORCH.md) 准备同级 Orchestrator 仓库和隔离执行环境。运行 `npm run e2e`，在回环地址启动临时 Hub 和已配对的执行单元，经过出题、发布、两次提交、Docker 评测、回执核对与榜单。它不连接开发站点或生产站点。`node tests/browser.js` 单独检查八份示例题及工作区。
 
 ### 自己开一场比赛
 
-以下网页操作需要已绑定管理员的 HTTPS 站点。先用 NAccount 登录；节点和程序使用独立的项目 API 密钥。
+以下网页操作需要已绑定管理员的 HTTPS 站点。先用 NAccount 登录；程序按项目授权，计算单元只在 Orch 接入。
 
-1. 新建私有项目。在“节点与授权”签发 `runner`。仅对自己控制且能接触私有源码和隐藏测试的主机设置 `trusted: true`。将只显示一次的节点密钥通过私有环境变量 `FORGE_KEY` 传给独立进程，**不要用管理员密钥运行节点**。本机默认地址即可，远程需指定 HTTPS origin `FORGE_URL`。F005 还需管理员批准 `calibrated: true`，在空闲节点上运行 `python -B -m runner --calibrate standard` 并确认结果稳定。
-2. 在节点执行 `python -B -m runner`，按 Ctrl+C 停止；`--once` 最多领取一个用例。没有合适节点时保持排队。测试生成的 F005 已固定到原测试节点；若要重跑需以新校准节点 ID 重新发布并创建竞赛。
+1. 新建私有项目，按 [Orch 接入](docs/ORCH.md) 配置项目绑定和允许使用的计算单元。在“节点与授权”确认只读目录。
+2. 缺少合适单元时保持排队，可随时取消。F005 需指定已在 Orch 完成校准的单元 UUID。
 3. 在项目根运行下列命令。生成器写入忽略目录，不覆盖旧数据。F005 还要在编号后传节点 UUID。
 
 ```powershell
 python -B -m examples F002
 node tools/forge.js validate private/F002/problem.json
 node tools/forge.js verify private/F002/problem.json private/F002/improved.json private/F002/wrong.json
-python -B -m runner.local private/F002/problem.json private/F002/improved.json
+python -B -m evaluator.local private/F002/problem.json private/F002/improved.json
 ```
 
-   `validate` 只查结构。出题人可在可信本机用 `verify` 跑五类测试，并确认正式集能判错指定错误解；不上传题包、不发布。只想试用可直接运行 `node tools/forge.js verify examples/project`。参赛者的 `runner.local` 仍只跑样例和开发集。详见[验题范围](docs/CONTRACT.md#发布前验题)。
+   `validate` 只查结构。出题人可在可信本机用 `verify` 跑五类测试，并确认正式集能判错指定错误解；不上传题包、不发布。只想试用可直接运行 `node tools/forge.js verify examples/project`。参赛者的 `evaluator.local` 仍只跑样例和开发集。详见[验题范围](docs/CONTRACT.md#发布前验题)。
 
 4. “题库与版本 → 新建题目”可直接填写标准题，或导入 `problem.json`。题面支持标题、粗体、行内代码和代码块；HTML 只作为文字展示。分片、判题器和其他题型保留高级 JSON。出题者保存草稿后，由管理员审核发布，再基于发布版本创建竞赛。
    - 发布前，草稿作者或管理员可在“工作草稿 → 参考解验题”粘贴参考解和可选的已知错误解。与离线 `verify` 不同，网页会将解法保存到私有存储，由项目授权的受信任本地节点评测，不使用云端算力。关闭窗口后可从“验题报告”查看进度、取消或重验。管理员审核时也能看到结果；重新保存草稿后需重新验题。
@@ -69,7 +62,7 @@ python -B -m runner.local private/F002/problem.json private/F002/improved.json
    - 支持允许本地执行、无自定义检查器的单段标准题，最多 32 个正式点、每点时限不超过 30 秒。关闭窗口不会取消任务，按原顺序重新选择两个版本可查进度、取消或查看最近 5 次记录。节点或环境变化时不会换机接管。
    - 报告列出每轮加权耗时、四轮中位数、范围和峰值内存。相同代码和参数只用于观察波动。提速提示仅供筛选；复测不代替独立终测，也不会自动归档。
    - 管理员可以选择已完成的正式提交执行“独立终测”。终测和泛化均成功后，点击终测行的“归档”，再到“算法仓库”下载。
-6. 在“研发任务”选择正式成绩作为起点，或用 `agent` 从指定场次的题面开始。非模型任务可手动推进，或让 `node tools/director.js <任务UUID>` 持续推进。自动调用模型与云操作都需要额外授权，参阅运行手册。只验证流程可用 `python -B -m tests.evolution`，它使用固定提案，不访问模型。
+6. 在“研发任务”选择正式成绩作为起点，或用 `agent` 从指定场次的题面开始。非模型任务可手动推进，或让 `node tools/director.js <任务UUID>` 持续推进。自动调用模型与云操作都需要额外授权，参阅运行手册。只验证流程可用 `node tests/director-repair.js`，它使用固定提案，不访问模型。
    - 单种子耗时优化可开启“固定节点自动复测”，选择本地节点和 1–10 组上限。若沿用默认参数，点“只保留首个种子，移除权重并改用 ms”，再核对参数并创建。默认关闭。
    - 在“研发任务 → 接力优化”选择协作研发场次、固定节点及至少两个 Agent，分别填写模型和策略。每人先独立作答，再由其他参与者接手当前基准。“分析”可查看各自的提交、晋级次数及“接力 #轮次”。仅验证本地流程可运行 `node tests/relay-browser.js`（Chrome、Docker、固定提案，不调用模型）。
    - “分析”区分单次初测和当前基准，可查看每轮跳过或晋级的原因、复测详情及剩余预算。四轮稳定提速且峰值内存没有增加才替换基准；达到复测上限或连续未改善上限即停止。符合条件时点击“独立终测”并确认，系统不会自动归档。
@@ -82,11 +75,11 @@ python -B -m runner.local private/F002/problem.json private/F002/improved.json
 
 | 位置 | 职责 |
 |---|---|
-| `server/`、`migrations/` | Worker API、项目权限、D1 状态与并发控制、R2 快照、评分、调度、搜索 |
+| `server/`、`migrations/` | Worker API、项目权限、D1 状态与并发控制、R2 快照、评分、Orch 回执、搜索 |
 | `web/` | 七个工作区、暗色与浅色主题、移动宽度布局 |
-| `runner/` | 领取租约、心跳、Docker 编译与执行、独立裁判、开发集本地运行 |
-| `tools/` | 题目工程打包、CLI、MCP stdio、研发与云调度客户端 |
+| `evaluator/` | Orch 一次性工作负载的 Docker 判题插件、独立裁判和离线验证 |
+| `tools/` | 题目工程打包、CLI、MCP stdio、研发客户端 |
 | `examples/` | 原创生成器、参考解、错误解、函数型工程、独立导出消费示例 |
 | `.sba/` | SpringBok 声明与部署适配器，非上线凭据 |
 
-**安全边界**：只适合受控的内部环境试用。管理员、Runner 和有权代表参赛身份发起研发的 director 均须可信。未完成针对恶意参赛者的生产安全审查。不要提交 `private/`、`.dev.vars`、私有数据、算法包或备份；公开题面、样例与 SDK 中不应包含秘密。
+**安全边界**：只适合受控的内部环境试用。管理员、Orch 控制器与获授权的宿主机 和有权代表参赛身份发起研发的 director 均须可信。未完成针对恶意参赛者的生产安全审查。不要提交 `private/`、`.dev.vars`、私有数据、算法包或备份；公开题面、样例与 SDK 中不应包含秘密。

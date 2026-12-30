@@ -3,8 +3,8 @@
 import re
 import subprocess
 
-from runner.judge import evaluate
-from runner.sandbox import DEFAULT
+from evaluator.judge import evaluate
+from evaluator.sandbox import DEFAULT
 
 
 def exercise():

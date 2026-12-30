@@ -7,8 +7,7 @@ import threading
 import unittest
 from unittest.mock import MagicMock, patch
 
-from runner import judge, sandbox
-from runner.__main__ import StartupWindow
+from evaluator import judge, sandbox
 
 
 class SandboxDeadlines(unittest.TestCase):
@@ -83,9 +82,7 @@ class SandboxDeadlines(unittest.TestCase):
         with self.assertRaisesRegex(sandbox.Failure, "lease lost"):
             self.open()
         self.proc.stdin.write.assert_not_called()
-        window = StartupWindow()
-        window.append(self.trace[0])
-        self.assertEqual(window.header(), "")
+        self.assertFalse(self.trace[0]["ready"] or self.trace[0]["startupExpired"])
         self.proc.wait.assert_called_once_with(timeout=0.25)
 
     def test_early_eof_does_not_wait_twice_for_a_stuck_launcher(self):

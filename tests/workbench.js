@@ -5,7 +5,7 @@ import { judge } from './docker-judge.js';
 import { chromium } from 'playwright-core';
 import { fixture, origin } from './oidc-fixture.js';
 import { routeBrowser } from './browser-fixture.js';
-import { runner } from '../server/scheduler.js';
+import { simulate } from './orch-fixture.js';
 import { arenaApi } from '../server/arena.js';
 import { checkExperiment, checkTimingDraft, checkVersions, holdSources } from './version-browser.js';
 
@@ -26,7 +26,7 @@ const cases = [
 ];
 
 const hello = { environment: 'browser', profiles: ['standard'] };
-const call = async (db, node, op, data) => runner(db, await db.get('identity', node.id), op, data);
+const call = async (db, node, op, data) => simulate(db, await db.get('fixtureUnit', node.id), op, data);
 async function finish(db, node, task, stage, source, status) {
   assert.equal(task.stage, stage);
   assert.deepEqual(task.source.files, { 'main.py': source });
@@ -51,8 +51,7 @@ test('author, reviewer and participant: UI to Docker and leaderboard', async (t)
   };
   const project = db.create('project', 'root', { name: '工作台验收', public: false, language: 'python' });
   const nodes = [1, 2, 3].map((i) =>
-    db.create('identity', project.id, {
-      role: 'runner',
+    db.create('fixtureUnit', project.id, {
       name: `Local Docker ${i}`,
       location: 'local',
       trusted: true,
@@ -147,7 +146,7 @@ test('author, reviewer and participant: UI to Docker and leaderboard', async (t)
     await page.keyboard.press('Escape');
     await click('[data-action=verifydraft]:has-text("验题报告")');
     await see('#verification', '排队中');
-    await see('#verification', '匹配的本地节点离线');
+    await see('#verification', '没有已授权的受信任本地节点');
     await click('#verify-action');
     await see('#verification', '已取消');
     await click('#verify-action');
@@ -164,7 +163,7 @@ test('author, reviewer and participant: UI to Docker and leaderboard', async (t)
       v.leases[earlier.index].until = Date.now() + offset;
       await db.save(v);
     };
-    await shiftDeadline(30000);
+    await shiftDeadline(15000);
     await see('#verification', '有测试点待续约');
     await shiftDeadline(-1);
     await see('#verification', '1 个测试点未按时回报');
@@ -304,7 +303,7 @@ test('author, reviewer and participant: UI to Docker and leaderboard', async (t)
     assert(await el('#report-source').isHidden());
     await see('#result', '-2 -1 -1 0');
     await see('#result', '第 1 项内容不同');
-    assert.doesNotMatch(await el('#result').textContent(), /"runner"|"environment"|Local Docker/);
+    assert.doesNotMatch(await el('#result').textContent(), /"unitId"|"environment"|Local Docker/);
     await see('#result', '中位耗时');
     assert.equal(await el('#result .metrics').count(), 0);
     await see('#result .split pre', '4');
@@ -456,7 +455,7 @@ test('author, reviewer and participant: UI to Docker and leaderboard', async (t)
     await page.keyboard.press('Escape');
     await page.setViewportSize({ width: 1440, height: 940 });
     await click('nav [data-id=nodes]');
-    await see('main', '算力节点 · 0 执行中');
+    await see('main', 'Orch 计算单元 · 0 执行中');
     const [arena] = await db.list('arena', project.id);
     const live = await arenaApi(db, { ...admin, name: 'Reviewer' }, 'submit', {
       arena: arena.id,
@@ -466,7 +465,7 @@ test('author, reviewer and participant: UI to Docker and leaderboard', async (t)
     });
     const point = await call(db, node, 'claim', hello);
     assert.equal(point.job, live.id);
-    await see('main', '算力节点 · 1 执行中');
+    await see('main', 'Orch 计算单元 · 1 执行中');
     await click(`[data-action=job][data-id="${live.id}"]`);
     await see('#history .dispatch', '执行中');
     await see('#history .dispatch', 'Local Docker 1');

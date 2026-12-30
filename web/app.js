@@ -1,5 +1,5 @@
 import { $, api, request, btn, table, esc, opts, fmt, short, bar, empty } from './ui.js';
-import { nodeTable } from './fleet.js';
+import { nodeTable } from './units.js';
 import { researchTable } from './research-status.js';
 import { draftRow } from './verification.js';
 import { verdict } from './report.js';
@@ -248,63 +248,19 @@ async function render() {
       action('grant', '授权 NAccount 用户') +
       '</div>';
     body =
-      nodeTable(w, projects) +
+      nodeTable(w) +
       bar('项目授权') +
       table(
-        ['名称', '角色', '身份 ID', '位置', '最近领取检查', '操作'],
+        ['名称', '角色', '身份 ID', '操作'],
         w.people.map((n) => [
           esc(n.name),
           n.role + (n.revoked ? '' : n.canRotate ? ' · API' : ' · NAccount'),
           esc(n.id),
-          n.role === 'runner' ? n.location : '—',
-          n.revoked ? '已撤销' : n.seen ? esc(new Date(n.seen).toLocaleString()) : '—',
-          (n.calibrations ? btn('calibration', '校准数据', n.id) : '') +
-            (n.revoked
-              ? n.calibrations
-                ? ''
-                : '—'
-              : (n.canRotate ? btn('rotate', '换钥', n.id) : '') + btn('revoke', '撤销', n.id, 'danger')),
+          n.revoked
+            ? '已撤销'
+            : (n.canRotate ? btn('rotate', '换钥', n.id) : '') + btn('revoke', '撤销', n.id, 'danger'),
         ]),
       );
-    const pool = w.cloud;
-    body += bar(
-      '云端计算池' + (pool?.paused ? ' · 已暂停' : ''),
-      pool
-        ? btn('cloudstate', '查看配置') + btn('cloudcontrol', '预算与启停') + btn('cloudbill', '账单核对')
-        : action('pool', '登记计算池'),
-    );
-    if (pool) {
-      body +=
-        '<p class="dim">已预留 ' +
-        fmt(pool.spent) +
-        ' / ' +
-        fmt(Math.min(pool.creditMicros, pool.budgetMicros)) +
-        ' µUSD · 截止 ' +
-        esc(new Date(pool.expires).toLocaleString()) +
-        '</p>' +
-        table(
-          [
-            '实例',
-            '区域',
-            '状态',
-            '确认启动次数',
-            '已停止时段（秒）',
-            '单次上限（秒）',
-            '单次预留 µUSD',
-            '最晚停机',
-          ],
-          pool.pool.map((vm) => [
-            esc(vm.instance),
-            esc(vm.zone),
-            esc(vm.phase),
-            vm.starts || 0,
-            fmt((vm.observedMs || 0) / 1000),
-            vm.maxSeconds,
-            vm.reserveMicros,
-            vm.stopAt && vm.phase !== 'stopped' ? esc(new Date(vm.stopAt).toLocaleString()) : '—',
-          ]),
-        );
-    } else body += empty('未登记云节点。登记不会启动实例，云端操作还需单独授权调度器。');
   }
   main.innerHTML = '<div><div class="bar">' + heading + primary + '</div>' + body + '</div>';
   if ($('#arena')) {
@@ -327,7 +283,7 @@ function clearProjectLink() {
     history.replaceState(null, '', location.pathname + location.search);
 }
 const workspace = (project, isAdmin) =>
-  api('workspace', { project, includeRunners: page === 'nodes' && isAdmin });
+  api('workspace', { project, includeUnits: page === 'nodes' && isAdmin });
 async function refresh(selected = project()) {
   const current = ++loading;
   ++view;

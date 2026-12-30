@@ -1,13 +1,11 @@
 """Runs trusted, self-contained fixtures inside the real offline container boundary."""
 
-import hashlib
 import json
 import subprocess
 
 from examples.catalog import py
-from runner.__main__ import work
-from runner.judge import evaluate
-from runner.sandbox import DEFAULT, docker_env, timings
+from evaluator.judge import evaluate
+from evaluator.sandbox import DEFAULT, docker_env, timings
 
 
 def native_parameters():
@@ -31,26 +29,9 @@ def native_parameters():
         try:
             for params in [{"seed": 7}, {}, {"seed": 91}]:
                 source = dict(language=language, files=files, params=params)
-                task = dict(
-                    job=f"{language}-{params.get('seed', 'default')}",
-                    index=0,
-                    token="fixture",
-                    leaseSeconds=45,
-                    stage="official",
-                    source=source,
-                    sourceHash=hashlib.sha256(json.dumps(source).encode()).hexdigest(),
-                    problem=problem,
-                    test=dict(input="", expected=json.dumps(source["params"])),
-                )
-
-                def call(op, payload):
-                    if op == "claim":
-                        return task
-                    if op == "heartbeat":
-                        return
-                    assert op == "result" and payload["report"]["status"] == "ok", payload
-
-                work(call, {"standard": image}, cache)
+                case = dict(input="", expected=json.dumps(source["params"]))
+                report = evaluate(problem, case, source, image, cache, language)
+                assert report["status"] == "ok", report
         finally:
             timings.reset(token)
         assert [s["mode"] for s in trace] == ["build", "run", "run", "run"], trace
@@ -60,6 +41,14 @@ def native_parameters():
 def exercise():
     p = {"type": "standard", "timeMs": 3000, "memoryMB": 128}
     case = {"input": "21\n", "expected": "42"}
+    for program, expected in [("print(", "compile"), ("raise RuntimeError()", "runtime"),
+                              ("print(0)", "wrong"), ("print(42)", "ok")]:
+        cache = {}
+        result = evaluate(p, case, py(program), cache=cache, cache_key="test", inline_python=True)
+        assert result["status"] == expected, result
+        assert bool(cache) == (expected == "ok")
+    assert "checkSyntax" not in cache["test"] and cache["test"]["params"] == {}
+    print("Single-container Python cold start and cache isolation passed", flush=True)
     native = dict(
         language="cpp",
         files={

@@ -5,7 +5,7 @@ import { fixture, origin } from './oidc-fixture.js';
 import { routeBrowser } from './browser-fixture.js';
 
 export async function directorFixture(t, name) {
-  const { env, claims } = await fixture(t, { liveClock: true }),
+  const { env, claims, db } = await fixture(t, { liveClock: true }),
     objects = new Map();
   const browser = await chromium.launch({
     channel: process.env.FORGE_TEST_BROWSER || 'chrome',
@@ -38,6 +38,9 @@ export async function directorFixture(t, name) {
   };
   const admin = client(env.FORGE_ADMIN_KEY);
   const project = (await admin('project', { name, language: 'python' })).id;
-  const grant = (role, name = role) => admin('access', { project, role, name, trusted: role === 'runner' });
-  return { page, el, click, errors, admin, project, grant, client, origin };
+  const grant = (role, name = role) => admin('access', { project, role, name });
+  const { simulate, unit } = await import('./orch-fixture.js');
+  const n = await unit(db, project, '本机验收节点');
+  const simulateUnit = (op, x) => simulate(db, n, op, x);
+  return { simulateUnit, page, el, click, errors, admin, project, grant, client, origin };
 }

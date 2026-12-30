@@ -57,7 +57,7 @@ function comparable(job, task) {
     Object.keys(job.parts).length === job.total &&
     Object.values(job.parts).every(
       (p) =>
-        !p.retries && p.ms > 0 && p.runner === task.retest.node && p.environment === task.screen.environment,
+        !p.retries && p.ms > 0 && p.unitId === task.retest.node && p.environment === task.screen.environment,
     )
   );
 }
